@@ -2,8 +2,11 @@
 
 `ERAWLT/rgb-lib` carries a short series of commits for the ERA Wallet companion app, its only
 consumer, which links it through `packages/era_rgb` (flutter_rust_bridge) with
-`default-features = false`, pinned **by rev** of an `era/*` branch. Three bases:
+`default-features = false`, pinned **by rev** of an `era/*` branch. Four bases:
 
+- **`era/beta9-bfa`** (25.12.2026, not in the app yet): RGB-Tools/rgb-lib `0.3.0-beta.9`
+  (`be7ce810`), the release UTEXO issued its mainnet USDT with, and the series of `era/next-bfa`
+  merged into it. See [Carried onto RGB-Tools beta.9](#carried-onto-rgb-tools-beta9-erabeta9-bfa).
 - **`era/next-bfa`** (24.11.2026, the app's from bridge API 28): RGB-Tools/rgb-lib `next`
   (`4d87b37`, RGB-Tools PR #124, crate version `0.3.0-beta.7`), the rgb-lib UTEXO's signet sandbox
   supports, and the series of `era/beta8-bfa` carried onto it. See
@@ -35,6 +38,76 @@ Rules for the branch:
 - A new UTEXO base gets a **new branch** (see [Carrying the series](#carrying-the-series-onto-a-new-utexo-tag)),
   never a rebase of this one.
 - Commits are authored by people, with no AI co-author trailers.
+
+## Carried onto RGB-Tools beta.9 (`era/beta9-bfa`)
+
+**Why** (25.12.2026): the USDT contract UTEXO issued on mainnet, and the new one on its signet, are of
+the BFA schema of rgb-schemas 0.11.2-rc.4 (`rgb:sch:8bXZ1WTx…#british-organic-hippie`), which only
+rgb-lib `0.3.0-beta.9` has. The BFA of `era/next-bfa` (`3I0xZVEQ…`) is another schema.
+
+**Base:** RGB-Tools/rgb-lib `0.3.0-beta.9` @ `be7ce810`. `era/next-bfa`'s base `4d87b37` is an
+ancestor of it.
+
+**How:** one merge of `era/next-bfa` (`1f110965`) into `be7ce810`, not a cherry-pick of the series.
+Beta.9's history holds the previous base, so a merge resolves each conflict once and keeps every
+commit of the series reachable under the hash the tables below give it. `era/next-bfa` stays as it
+is for the app versions that pin it.
+
+What the resolution decided, beyond keeping both sides:
+
+| Where | Decision |
+|---|---|
+| `Cargo.toml`, `migration/` | beta.9's versions; the diet's `reqwest` / `rustls` / `tokio` lines kept. `migration/Cargo.toml` is upstream's as it is: beta.9 splits the CLI off by a feature as the fork did. The lock files are beta.9's completed by `cargo tree`, bitreq held at 0.3.5. The versions the app had moved ahead of the fork's lock for a security fix (curve25519-dalek 5.1.0, url 2.5.9, libsqlite3-sys 0.39) are met by it |
+| `src/api/proxy.rs` | beta.9 tells the caller of a post whether the proxy may have received it. A refusal the forwarder itself answers, and a failure to connect to it, say it did not; any other answer says it may have |
+| `src/wallet/online.rs`, `src/no_wallet/validation.rs` | the clients beta.9 builds from a URL (releasing a transfer's data, listing the transfers of a proxy invoice, the reject list of a validation) come from the wallet's route like every other ([§4](#4-proxy-forwarder-e7bdaa4)) |
+| `src/wallet/backup.rs` | beta.9 checks a truncated backup too; its reader is kept, with the fork's error, which the app matches by its text |
+| `src/wallet/core.rs` `setup_rgb` | **to report upstream**: a wallet imports every supported schema it lacks, by ID. Upstream imports only while the stock knows fewer schemas than `NUM_KNOWN_SCHEMAS`; the superseded IFA and BFA stay in the stock, so a wallet that knew all five would never be given the new two, and could neither issue nor receive an asset of them |
+| `src/wallet/core.rs`, the colored fast sync | beta.9 also asks about the scripts of unconfirmed payments and of TXs dropped in the last 14 days. The scripts of the coins an unrecorded own spend uses are left out (`spks_of_open_spends`): asked about, BDK would learn that spend outside the check, and CC-99 would have nothing to complete ([§6](#6-completing-an-own-unrecorded-spend-cc-99)) |
+| the same | a payment the host forgot ([§10](#10-a-dropped-payment-the-host-forgets-l4b)) is dropped "until mined", a time that never passes: what counts for the 14 days is when it was last seen |
+
+**What upstream does itself now.** Before the check compares anything, beta.9's colored sync drops the
+rows of a payment that was replaced (`drop_db_txos_of_replaced_txs`): deleted when no RGB operation
+names them, marked as not existing when only a receive does. [§9](#9-a-replaced-payment-of-envelopes-cc-115)
+describes the previous bases. Here:
+
+- without `complete_unrecorded_spends` too, `go_online` goes through after a fee bump, and a payment
+  that comes back gets new rows instead of its old ones;
+- an open blind invoice on a replaced envelope no longer refuses `go_online`. Its coin is gone until
+  the payment is back, and beta.9 refuses a consignment paying it, so the sender does not broadcast;
+- the BTC change of an own send whose TX another install replaced is dropped as well, so `go_online`
+  no longer refuses and the transfer waits for confirmations for good, with no error to the host
+  (what the review of CC-115 had condition (c) prevent). Pinned: it is never reported as done, nor its
+  asset as spendable;
+- the fork's marking is left with the rows upstream keeps: those a coloring other than a receive's
+  names once its transfers have all failed, which upstream refuses for good, and those whose
+  replacement only the vanilla scan shows, as it comes after upstream's drop (`create_utxos`).
+
+BDK does record evictions now: the fast and full syncs carry the TXIDs they expect. The full scan of
+`go_online` still does not. bdk_wallet 3.2.1 also drops an unconfirmed TX whose signature of a coin
+it owns does not verify, so an indexer cannot make a wallet believe its coins were spent by a TX
+nobody signed.
+
+**Databases:** four migrations after `next`'s. A wallet this branch opened is not opened by a build on
+`era/next-bfa`, and its consignment files are renamed (`.rgb`). The way up is pinned with a wallet
+`1f110965` wrote (`src/wallet/test/superseded_schemas.rs`, `fixtures/1f11096/`): it restores, opens and
+sends, and the assets of the superseded IFA and BFA stay listed with their balances. Those can no
+longer be received by a wallet on this base (`UnknownRgbSchema`).
+
+**One instance per wallet:** beta.9 holds an exclusive lock on `wallet.lock` in the wallet directory
+while a wallet is open (`WalletAlreadyOpen`), and a file restore interrupted halfway leaves
+`restore.in_progress`, refused by the constructors (`WalletRestoreIncomplete`) and cleaned up by the
+next restore. Neither goes into a backup. The VSS restore keeps its own staging and rename.
+
+**What the bridge adapts:** `WalletData` has `address_reuse_vanilla` and
+`address_reuse_colored_auto`; `blind_receive` and `witness_receive` take a `ReceiveAmountPolicy` and a
+`quota`; one transport endpoint per invoice (`MAX_TRANSPORT_ENDPOINTS`); the errors `SendCancelled`,
+`WalletAlreadyOpen`, `WalletRestoreIncomplete`.
+
+**Gates** (25.12.2026, macOS, before the push): every step of era.yml's `check` job: format, the
+three `cargo check` sets, both bindings, the diet, HTTP-client and proxy-client guards, the unit
+tests (281 passed, 0 failed: 60 of `unrecorded_spends`, 8 of `evm_unavailable`, 7 of
+`sender_ack_onchain`), the pending ports, the migration crate. Undoing the `setup_rgb` or the
+forgotten-payment change fails the tests that pin them.
 
 ## Carried onto RGB-Tools next (`era/next-bfa`)
 
@@ -2770,6 +2843,9 @@ in `the_fast_sync_asks_about_the_addresses_handed_out_only` says so, and the evi
 `a_lost_spend_that_leaves_the_mempool_lets_go_online_through` is the one to check.
 
 ## 9. A replaced payment of envelopes (CC-115)
+
+> Since `era/beta9-bfa` upstream settles most of these cases itself, before the check:
+> [Carried onto RGB-Tools beta.9](#carried-onto-rgb-tools-beta9-erabeta9-bfa) says what is left here.
 
 `09cbbda`, then `93a3fc8` to `112054c` after its review (no blocker, no major; [below](#from-the-review)),
 a release gate of the app's envelope payments (T3.3) on top of

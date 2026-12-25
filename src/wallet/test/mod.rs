@@ -742,10 +742,10 @@ mod delete_transfers;
 #[cfg(feature = "electrum")]
 mod drain_to;
 // ERA fork: backups an older rev wrote, which must keep restoring
-pub(crate) mod era_fixtures;
-// ERA fork: the fork's own paths on the regtest services (era.yml, era-regtest)
 #[cfg(feature = "electrum")]
 mod dry_run;
+pub(crate) mod era_fixtures;
+// ERA fork: the fork's own paths on the regtest services (era.yml, era-regtest)
 #[cfg(feature = "electrum")]
 mod era_regtest;
 #[cfg(feature = "electrum")]
@@ -842,6 +842,9 @@ mod sign_psbt;
 mod sync;
 #[cfg(feature = "electrum")]
 mod validate_consignment;
+// ERA fork: a wallet of the previous base holding assets of schemas beta.9 superseded
+#[cfg(feature = "esplora")]
+mod superseded_schemas;
 // ERA fork: CC-99, CC-115 and L4b, on the scripted chain
 #[cfg(feature = "esplora")]
 mod unrecorded_spends;

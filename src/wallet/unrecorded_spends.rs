@@ -30,12 +30,15 @@
 //! payment was replaced before it confirmed (an RBF, or another wallet on the same seed spending
 //! the same coins). Its row is `exists && !spent`, BDK no longer lists it, and nothing spends it.
 //! When BDK has seen the payment and no longer holds it as canonical (it learnt a conflicting TX,
-//! or the payment descends from one: BDK records no eviction, since rgb-lib's requests carry no
-//! expected TXIDs), no transfer of this wallet still in play names that TX, and the wallet's
-//! records leave the coin empty, the check marks the row as not existing (`exists` false, as a TXO
-//! of a TX that has not reached the network is) instead of refusing: out of every selection and of
-//! the check, and back as it was once a sync sees the payment canonical again. Any other coin
-//! without a spender is refused as before. See the fork's `ERA.md`, section 9.
+//! the payment descends from one, or a sync found it gone from the mempool), no transfer of this
+//! wallet still in play names that TX, and the wallet's records leave the coin empty, the check
+//! marks the row as not existing (`exists` false, as a TXO of a TX that has not reached the network
+//! is) instead of refusing: out of every selection and of the check, and back as it was once a sync
+//! sees the payment canonical again. Any other coin without a spender is refused as before. Since
+//! beta.9 upstream's colored sync drops most such rows before the check
+//! (`drop_db_txos_of_replaced_txs`); left here are the ones it keeps for a coloring of a failed
+//! transfer, and the ones whose replacement only the vanilla scan shows. See the fork's `ERA.md`,
+//! section 9 and "Carried onto RGB-Tools beta.9".
 
 use super::*;
 use crate::wallet::offline::ASSET_ID_PREFIX;
@@ -127,8 +130,7 @@ pub(crate) struct SpendView {
     pub(crate) colored_outputs: BTreeMap<String, Vec<(BdkOutPoint, bool)>>,
     /// ERA fork (CC-115): of the transactions that created divergent coins, those BDK has seen
     /// (its graph holds them) and no longer holds as canonical: in conflict with a transaction it
-    /// learnt, or descending from one (BDK records no eviction for this wallet: its requests carry
-    /// no expected TXIDs). One BDK never saw is not among them.
+    /// learnt, descending from one, or evicted. One BDK never saw is not among them.
     pub(crate) non_canonical_creators: BTreeSet<String>,
 }
 

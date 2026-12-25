@@ -206,3 +206,87 @@ fn generate_backup_fixtures() {
     )
     .unwrap();
 }
+
+/// The seed of the wallets of the fixtures with keys: the well-known test vector of BIP-39.
+pub(crate) const FIXTURE_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                           abandon abandon abandon abandon about";
+
+/// Writes `fixtures/<rev>/schemas_*` to `ERA_FIXTURE_OUT`: a wallet as the bridge opens it (one
+/// allocation per UTXO) holding an NIA, an IFA and a BFA asset (the BFA's mint right only), sealed
+/// with [`FIXTURE_PASSWORD`], the asset IDs in that order, and the scripted chain it was made on.
+/// Run by hand on the rev the fixture stands for, as [`generate_backup_fixtures`] is, with
+/// `ScriptedChain::dump` copied in too (before beta.9 the tickers are plain strings).
+#[cfg(feature = "esplora")]
+#[test]
+#[ignore = "writes the fixtures, run by hand on the rev they stand for"]
+fn generate_schemas_fixture() {
+    use super::scripted_chain::*;
+    let out = PathBuf::from(std::env::var("ERA_FIXTURE_OUT").unwrap());
+    let chain = ScriptedChain::start();
+    let keys = restore_keys(
+        BitcoinNetwork::Regtest,
+        FIXTURE_MNEMONIC.to_string(),
+        WitnessVersion::Taproot,
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut wallet = get_test_wallet_raw_in(
+        root.path().to_str().unwrap(),
+        &SinglesigKeys::from_keys(&keys, None),
+        Some(1),
+        BitcoinNetwork::Regtest,
+    );
+    let online = wallet.go_online(online_options(&chain)).unwrap();
+    chain.fund(&wallet.get_address().unwrap(), FUNDING);
+    chain.mine(1);
+    wallet
+        .create_utxos(online, false, Some(6), Some(UTXO_SATS), FEE_RATE, false)
+        .unwrap();
+    chain.mine(1);
+    let nia = issue(&wallet, vec![AMOUNT]);
+    let ifa = wallet
+        .issue_asset_ifa(
+            Some(TICKER.to_string()),
+            NAME.to_string(),
+            PRECISION,
+            vec![AMOUNT],
+            vec![],
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap()
+        .asset_id;
+    let bfa = wallet
+        .issue_asset_bfa(
+            Some(TICKER.to_string()),
+            NAME.to_string(),
+            PRECISION,
+            1,
+            31337,
+            s!("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap()
+        .asset_id;
+    fs::write(
+        out.join("schemas_assets.txt"),
+        format!("{nia}\n{ifa}\n{bfa}\n"),
+    )
+    .unwrap();
+    fs::write(
+        out.join("schemas_chain.json"),
+        format!("{:#}\n", chain.dump()),
+    )
+    .unwrap();
+    wallet
+        .backup(
+            out.join("schemas_file_backup.bin").to_str().unwrap(),
+            FIXTURE_PASSWORD,
+        )
+        .unwrap();
+}

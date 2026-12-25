@@ -1029,6 +1029,72 @@ impl ScriptedChain {
         }
     }
 
+    /// The chain as JSON: the transactions of every block by height, the ones in the mempool, and
+    /// the outputs the chain never saw created. [`Self::load`] reads it back, on any rev: the
+    /// hash and time of a block depend on its height alone.
+    pub(crate) fn dump(&self) -> Json {
+        let state = self.state();
+        let hex_of = |txids: &[Txid]| -> Vec<String> {
+            txids
+                .iter()
+                .map(|t| hex::encode(serialize(&state.txs[t])))
+                .collect()
+        };
+        let blocks: Vec<Vec<String>> = state.blocks.iter().map(|b| hex_of(&b.txids)).collect();
+        let mut foreign: Vec<(String, u64, String)> = state
+            .foreign
+            .iter()
+            .map(|(o, t)| {
+                (
+                    o.to_string(),
+                    t.value.to_sat(),
+                    t.script_pubkey.to_hex_string(),
+                )
+            })
+            .collect();
+        foreign.sort();
+        json!({"blocks": blocks, "mempool": hex_of(&state.mempool), "foreign": foreign})
+    }
+
+    /// A chain [`Self::dump`] wrote, on this rev or an older one.
+    pub(crate) fn load(dump: &str) -> Self {
+        let dump: Json = serde_json::from_str(dump).unwrap();
+        let chain = Self::start();
+        let txs = |list: &Json| -> Vec<Transaction> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|tx| {
+                    bdk_wallet::bitcoin::consensus::encode::deserialize_hex(tx.as_str().unwrap())
+                        .unwrap()
+                })
+                .collect()
+        };
+        for output in dump["foreign"].as_array().unwrap() {
+            chain.state().foreign.insert(
+                OutPoint::from_str(output[0].as_str().unwrap()).unwrap(),
+                TxOut {
+                    value: Amount::from_sat(output[1].as_u64().unwrap()),
+                    script_pubkey: ScriptBuf::from_hex(output[2].as_str().unwrap()).unwrap(),
+                },
+            );
+        }
+        let admit = |list: &Json| {
+            for tx in txs(list) {
+                let txid = tx.compute_txid();
+                let mut state = chain.state();
+                state.txs.insert(txid, tx);
+                state.mempool.push(txid);
+            }
+        };
+        for block in &dump["blocks"].as_array().unwrap()[1..] {
+            admit(block);
+            chain.mine(1);
+        }
+        admit(&dump["mempool"]);
+        chain
+    }
+
     /// Whether the indexer knows `txid` (in its mempool or in a block).
     pub(crate) fn knows(&self, txid: &str) -> bool {
         self.state().visible(&Txid::from_str(txid).unwrap())

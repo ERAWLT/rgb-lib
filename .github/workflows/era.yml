@@ -245,7 +245,9 @@ jobs:
       # behind a local Esplora and RGB proxy (src/wallet/test/scripted_chain.rs),
       # and so do the CC-99 ones (unrecorded spends), the S2 ones (an EVM
       # chain left out of the session, mockito endpoints) and the ones of a
-      # send whose sender proxy fails ack.get. era_test_count.sh puts the
+      # send whose sender proxy fails ack.get, and the ones of a wallet the
+      # previous base wrote, holding assets of the IFA and BFA schemas beta.9
+      # superseded. era_test_count.sh puts the
       # counts and any failure in the run's annotations (readable without the
       # log) and fails the step unless the CC-99, the S2 and the ack.get
       # modules ran all their tests.
@@ -264,9 +266,9 @@ jobs:
             wallet::test::scripted_chain:: wallet::test::unrecorded_spends:: \
             wallet::test::get_colored_address:: wallet::test::forwarder_v1:: \
             wallet::test::evm_unavailable:: wallet::test::sender_ack_onchain:: \
-            database::rgb:: 2>&1 | tee unit-tests.log || status=$?
+            wallet::test::superseded_schemas:: database::rgb:: 2>&1 | tee unit-tests.log || status=$?
           .github/scripts/era_test_count.sh unit-tests.log unit \
-            'wallet::test::unrecorded_spends::' 59 || status=1
+            'wallet::test::unrecorded_spends::' 60 || status=1
           .github/scripts/era_test_count.sh unit-tests.log unit-s2 \
             'wallet::test::evm_unavailable::' 8 || status=1
           .github/scripts/era_test_count.sh unit-tests.log unit-ack-get \

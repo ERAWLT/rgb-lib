@@ -217,7 +217,7 @@ pub(crate) fn get_test_wallet_raw(
     )
 }
 
-fn get_test_wallet_raw_in(
+pub(crate) fn get_test_wallet_raw_in(
     data_dir: &str,
     wallet_keys: &SinglesigKeys,
     max_allocations_per_utxo: Option<u32>,

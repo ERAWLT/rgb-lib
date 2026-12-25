@@ -3665,3 +3665,43 @@ fn a_marked_row_a_deleted_transfer_names_comes_back_as_a_new_row() {
     assert!(back.len() == 1 && back[0].exists && !back[0].spent);
     assert_eq!(payment.envelopes(&first), 1);
 }
+
+// beta.9 watches the scripts of a dropped TX for as long as it was known lately, to see it come
+// back. A payment the host forgot is dropped until mined, a time that never passes: what counts is
+// when it was last seen, or a fast sync would ask about its address for good
+#[test]
+#[parallel]
+fn a_forgotten_payment_is_watched_no_longer_than_a_dropped_one() {
+    let mut wallet = get_test_wallet(false, Some(1));
+    let now = now().unix_timestamp() as u64;
+    let paid = |wallet: &mut Wallet, nonce: u32, seen_at: u64| {
+        let address = wallet.get_colored_address().unwrap();
+        let tx = crate::bitcoin::Transaction {
+            version: crate::bitcoin::transaction::Version::TWO,
+            lock_time: crate::bitcoin::absolute::LockTime::ZERO,
+            input: vec![crate::bitcoin::TxIn {
+                previous_output: OutPoint::new(
+                    crate::bitcoin::Txid::from_str(FAKE_TXID).unwrap(),
+                    nonce,
+                ),
+                ..Default::default()
+            }],
+            output: tx_outputs(&[(address.as_str(), UTXO_SATS as u64)]),
+        };
+        let script = tx.output[0].script_pubkey.clone();
+        let txid = tx.compute_txid().to_string();
+        wallet
+            .bdk_wallet_mut()
+            .apply_unconfirmed_txs([(tx, seen_at)]);
+        assert_matches!(
+            wallet.forget_dropped_payment(txid.clone()).unwrap(),
+            DroppedPayment::Forgotten { .. }
+        );
+        script
+    };
+    let lately = paid(&mut wallet, 0, now - 60);
+    let long_ago = paid(&mut wallet, 1, now - DROPPED_TX_WATCH_SECS - 60);
+    let watched = wallet.non_canonical_txs_spks(KeychainKind::External);
+    assert!(watched.contains(&lately));
+    assert!(!watched.contains(&long_ago));
+}
