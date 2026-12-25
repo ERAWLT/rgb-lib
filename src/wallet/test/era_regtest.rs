@@ -401,10 +401,10 @@ fn miner_cli(args: &[&str]) -> String {
 
 // (e) CC-115: a payment of envelopes from outside the wallet (bitcoind's miner wallet) to two
 // colored addresses handed out, which the colored payment sync recorded while unconfirmed, is
-// replaced by a fee bump paying the same addresses before it confirms. Without the option,
-// go_online refuses (the payment's rows exist, BDK no longer holds it); with it, the rows of the
-// replaced payment are marked as not existing and the replacement's outputs, which the full scan
-// records, are the envelopes. Mining is held while the payment is unconfirmed.
+// replaced by a fee bump paying the same addresses before it confirms. Since beta.9 upstream's own
+// colored sync drops the rows of the replaced payment (drop_db_txos_of_replaced_txs), so go_online
+// passes with and without the option, and the replacement's outputs, which the full scan records,
+// are the envelopes. Mining is held while the payment is unconfirmed.
 #[test]
 #[parallel]
 fn era_a_replaced_payment_of_envelopes_lets_go_online_through() {
@@ -454,25 +454,22 @@ fn era_a_replaced_payment_of_envelopes_lets_go_online_through() {
     wait_for_esplora(&party, &replacement, true);
     wait_for_esplora(&party, &first, false);
 
-    let error = reopen(&mut party, false).unwrap_err();
-    assert_matches!(error, Error::Inconsistency { .. });
-    assert_eq!(error.inconsistency_reason(), None);
-    assert!(rows(&party, &first).iter().all(|t| t.exists));
-
-    reopen(&mut party, true).unwrap();
-    assert!(party.wallet.completed_spends().is_empty());
-    let first_rows = rows(&party, &first);
-    assert_eq!(first_rows.len(), 2);
-    assert!(first_rows.iter().all(|t| !t.exists && !t.spent));
-    assert!(envelopes(&mut party, &first).is_empty());
-    assert_eq!(envelopes(&mut party, &replacement).len(), 2);
+    // the option off, then on: upstream's sync has dropped the rows before the check, which then has
+    // nothing to refuse and the completion nothing to do
+    for complete in [false, true] {
+        reopen(&mut party, complete).unwrap();
+        assert!(party.wallet.completed_spends().is_empty());
+        assert!(rows(&party, &first).is_empty());
+        assert!(envelopes(&mut party, &first).is_empty());
+        assert_eq!(envelopes(&mut party, &replacement).len(), 2);
+    }
     drop(guard);
 
     // once mined, the replacement's envelopes stay and the next go_online passes
     mine(true);
     reopen(&mut party, true).unwrap();
     assert_eq!(envelopes(&mut party, &replacement).len(), 2);
-    assert!(rows(&party, &first).iter().all(|t| !t.exists));
+    assert!(rows(&party, &first).is_empty());
 }
 
 /// An EVM endpoint the test takes down and brings back (S2): a loopback HTTP server that answers

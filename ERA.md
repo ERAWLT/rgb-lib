@@ -109,6 +109,11 @@ tests (281 passed, 0 failed: 60 of `unrecorded_spends`, 8 of `evm_unavailable`, 
 `sender_ack_onchain`), the pending ports, the migration crate. Undoing the `setup_rgb` or the
 forgotten-payment change fails the tests that pin them.
 
+The first run on GitHub (51776800905 on `0913ab58`): `check` green; `era-regtest` 107 passed and one
+failed, `era_a_replaced_payment_of_envelopes_lets_go_online_through`, which still expected
+`go_online` to refuse without the option. That is the first point of "What upstream does itself now"
+above; the test was brought in line, the library unchanged.
+
 ## Carried onto RGB-Tools next (`era/next-bfa`)
 
 **Why** (24.11.2026): UTEXO's signet sandbox, where their test USDT (BFA,
@@ -748,7 +753,7 @@ skip it):
 | (c) `era_interrupted_send_completes_at_go_online` | D63 with the option: `send_end` dies after `ack.prepare` and the consignment post; the recipient refreshes, ACKs, gets the TX released and broadcasts it; the sender's `go_online` completes the send; both settle, balances as after a send that went through |
 | (c) `era_interrupted_send_goes_online_and_ends_again_without_the_option` | D63 without the option: `go_online` passes, the send stays `Initiated`; `send_end` called again ends it (`WaitingCounterparty`), the refresh sees the ACK, both settle |
 | (d) `era_a_send_the_migration_failed_with_its_tx_on_chain_is_refused` | review N5, staged: the status a donation broadcast before its commit set to `Failed`, as the `proxy_v1` migration sets it; with the option `UnrecordedSpend { transfer-failed }` naming the transfer, without it upstream's `Inconsistency`; twice, nothing written |
-| (e) `era_a_replaced_payment_of_envelopes_lets_go_online_through` | CC-115: bitcoind's wallet pays two colored addresses handed out (`get_colored_address`), the colored payment sync records it unconfirmed, `bumpfee` replaces it before it confirms (mining held); refused without the option; with it the replaced rows are marked as not existing (`spent` false), the replacement's outputs are the envelopes, and stay so once mined |
+| (e) `era_a_replaced_payment_of_envelopes_lets_go_online_through` | CC-115: bitcoind's wallet pays two colored addresses handed out (`get_colored_address`), the colored payment sync records it unconfirmed, `bumpfee` replaces it before it confirms (mining held); refused without the option; with it the replaced rows are marked as not existing (`spent` false), the replacement's outputs are the envelopes, and stay so once mined. Since `era/beta9-bfa` upstream drops the rows itself, with or without the option, and the test says so |
 
 **Result** (run 45268107710 on `8ccec08`, 24.11.2026, from the annotations): `check` green, the
 unit step 205 passed and 0 failed, the 58 of `unrecorded_spends` among them; `era-regtest` green,
