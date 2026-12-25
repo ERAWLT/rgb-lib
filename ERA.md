@@ -114,6 +114,13 @@ failed, `era_a_replaced_payment_of_envelopes_lets_go_online_through`, which stil
 `go_online` to refuse without the option. That is the first point of "What upstream does itself now"
 above; the test was brought in line, the library unchanged.
 
+Run 51779508865 on `a353bf59`, the rev the ERA app's bridge pins (API 32): `check` green, the unit
+step 249 passed and 0 failed (60 of `unrecorded_spends`, 8 of `evm_unavailable`, 7 of
+`sender_ack_onchain`); `era-regtest` green, 108 passed and 0 failed, the eight of `era_regtest`
+among them.
+The 32 more of the local count above are upstream's own in `api::proxy` and `database`, which the
+job's filter does not name.
+
 ## Carried onto RGB-Tools next (`era/next-bfa`)
 
 **Why** (24.11.2026): UTEXO's signet sandbox, where their test USDT (BFA,
