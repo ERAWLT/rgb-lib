@@ -293,6 +293,8 @@ thread_local! {
     pub(crate) static MOCK_GET_CONSIGNMENT_FAILURES: RefCell<u32> = const { RefCell::new(0) };
     pub(crate) static MOCK_TRANSFER_DELETE_FAILURES: RefCell<u32> = const { RefCell::new(0) };
     pub(crate) static MOCK_BROADCAST_FAILURES: RefCell<u32> = const { RefCell::new(0) };
+    // ERA fork (CC-99)
+    pub(crate) static MOCK_FAIL_BEFORE_COMPLETION_COMMIT: RefCell<Option<()>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "_online")]
@@ -702,6 +704,17 @@ pub fn mock_send_end_crash() -> bool {
     }
 }
 
+// ERA fork (CC-99): go_online fails after completing a spend, before its commit
+#[cfg(feature = "_online")]
+pub fn mock_fail_before_completion_commit() -> bool {
+    if MOCK_FAIL_BEFORE_COMPLETION_COMMIT.take().is_none() {
+        false
+    } else {
+        println!("simulating a failure before the completion commit (mock)");
+        true
+    }
+}
+
 // test utilities
 #[macro_use]
 mod utils;
@@ -728,8 +741,13 @@ mod create_utxos;
 mod delete_transfers;
 #[cfg(feature = "electrum")]
 mod drain_to;
+// ERA fork: backups an older rev wrote, which must keep restoring
+pub(crate) mod era_fixtures;
+// ERA fork: the fork's own paths on the regtest services (era.yml, era-regtest)
 #[cfg(feature = "electrum")]
 mod dry_run;
+#[cfg(feature = "electrum")]
+mod era_regtest;
 #[cfg(feature = "electrum")]
 mod export_contract;
 #[cfg(feature = "electrum")]
@@ -738,12 +756,27 @@ mod fail_transfers;
 mod fill_spv_proofs;
 #[cfg(feature = "electrum")]
 mod finalize_psbt;
+// ERA fork (S2): OnlineOptions::defer_unavailable_evm_chains, on the scripted chain
+#[cfg(feature = "esplora")]
+mod evm_unavailable;
+// ERA fork: OnlineOptions::forwarder_url, wallet level (era_beta8_pending: its mock proxies
+// speak protocol 0.2 and its wallets go online with indexer_url; the client-level tests in
+// api::forwarder run)
+#[cfg(all(feature = "esplora", era_beta8_pending))]
+mod forwarder;
+// ERA fork: the same on proxy protocol 1.0, for the sender's requests, on the scripted chain
+#[cfg(feature = "esplora")]
+mod forwarder_v1;
 mod get_address;
 mod get_asset_balance;
 #[cfg(feature = "electrum")]
 mod get_asset_metadata;
 #[cfg(feature = "electrum")]
 mod get_btc_balance;
+// ERA fork: Wallet::get_colored_address and the sync that sees a payment to it, on the scripted
+// chain
+#[cfg(feature = "esplora")]
+mod get_colored_address;
 #[cfg(feature = "_online")]
 mod get_fee_estimation;
 mod get_wallet_data;
@@ -793,13 +826,24 @@ mod new;
 mod refresh;
 #[cfg(feature = "electrum")]
 mod rust_only;
+// ERA fork: a chain for offline wallet tests (an Esplora indexer and an RGB proxy, protocol 1.0)
+#[cfg(feature = "esplora")]
+pub(crate) mod scripted_chain;
 #[cfg(feature = "_online")]
 mod send;
 #[cfg(feature = "electrum")]
 mod send_btc;
+// ERA fork: a send whose sender proxy fails ack.get, completed when its TX is on chain, on the
+// scripted chain
+#[cfg(feature = "esplora")]
+mod sender_ack_onchain;
 mod sign_psbt;
 #[cfg(feature = "electrum")]
 mod sync;
 #[cfg(feature = "electrum")]
 mod validate_consignment;
+// ERA fork: CC-99, CC-115 and L4b, on the scripted chain
+#[cfg(feature = "esplora")]
+mod unrecorded_spends;
+#[cfg(feature = "electrum")]
 mod witness_receive;

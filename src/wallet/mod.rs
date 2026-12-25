@@ -13,7 +13,12 @@ pub(crate) mod offline;
 pub(crate) mod online;
 pub mod rust_only;
 pub(crate) mod singlesig;
+// ERA fork (CC-99)
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+pub(crate) mod unrecorded_spends;
 pub mod utils;
+#[cfg(feature = "vss")]
+pub mod vss;
 
 #[cfg(test)]
 pub(crate) mod test;
@@ -45,23 +50,27 @@ pub use objects::{
     Metadata, Online, PendingVanillaTx, ProofOfReserves, PsbtInputInfo, PsbtInspection,
     PsbtOutputInfo, ReceiveData, ReceivedMint, Recipient, RgbAllocation, Token, TokenLight,
     Transaction, TransactionType, Transfer, TransferKind, TransferScope, TransferTransportEndpoint,
-    Unspent, Utxo, WalletData, WalletDescriptors, WitnessData,
+    Unspent, Utxo, VanillaTxRecord, WalletData, WalletDescriptors, WitnessData,
 };
 #[cfg(feature = "_online")]
 pub use objects::{
     BurnBeginResult, BurnDetails, EvmChain, InflateBeginResult, InflateDetails, LinkBeginResult,
     LinkDetails, MintBeginResult, MintDetails, OnlineOptions, OperationResult, RefreshFilter,
     RefreshResult, RefreshTransferStatus, RefreshedTransfer, SendBeginResult, SendDetails,
+    UnavailableEvmChain,
 };
 pub use offline::RgbWalletOpsOffline;
 #[cfg(feature = "_online")]
 pub use online::{RgbWalletOpsOnline, check_indexer_url};
-pub use singlesig::{SinglesigKeys, Wallet};
+pub use singlesig::{KeychainLayoutOverrides, SinglesigKeys, Wallet};
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+pub use unrecorded_spends::{CompletedSpend, DroppedPayment};
 
 pub(crate) use backup::WalletBackup;
 pub(crate) use core::{
     ASSETS_DIR, MEDIA_DIR, NUM_KNOWN_SCHEMAS, WALLET_LOCK_FILE, WalletCore, WalletInternals,
-    WalletManifest, db_exists, lock_wallet_dir, setup_bdk, setup_db, setup_new_wallet, setup_rgb,
+    WalletManifest, db_exists, lock_wallet_dir, rgb_state_refusal, setup_bdk, setup_db,
+    setup_new_wallet, setup_rgb,
 };
 #[cfg(feature = "_online")]
 pub use core::{SyncKeychain, SyncOptions, SyncStrategy};
@@ -158,6 +167,14 @@ pub(crate) const CONFIRMATION_MARGIN_SECS: u32 = 86400;
 /// seen by a full sync.
 #[cfg(any(feature = "electrum", feature = "esplora"))]
 pub(crate) const DROPPED_TX_WATCH_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// ERA fork (L4b): the eviction time [`Wallet::forget_dropped_payment`] gives a payment the host
+/// believes dropped. bdk_chain holds an unconfirmed TX as not canonical while its last eviction
+/// is not older than its last sighting: no sighting reaches this, so only an anchor (the TX
+/// mined) makes it canonical again. `i64::MAX`, not `u64::MAX`: a store that keeps the time as a
+/// signed integer must not wrap it.
+#[cfg(any(feature = "electrum", feature = "esplora"))]
+pub(crate) const DROPPED_UNTIL_MINED: u64 = i64::MAX as u64;
 
 /// Maximum proof of work difficulty (leading zero bits) the wallet accepts to compute when posting
 /// a consignment; a proxy requiring more cannot be used to create transfers.

@@ -241,6 +241,7 @@ pub use crate::{
 #[cfg(feature = "wallet")]
 pub use crate::{
     database::enums::{ReceiveAmountPolicy, TransferStatus, WalletTransactionType},
+    error::{InconsistencyReason, RgbStockDamage, UnrecordedSpendReason},
     wallet::utils::block_on,
 };
 
@@ -563,6 +564,8 @@ use crate::utils::atomic_write_with;
 use crate::utils::{atomic_tmp_path, atomic_write, create_dir_synced, sync_dir};
 #[cfg(all(test, feature = "wallet"))]
 use crate::wallet::test::RestorePermissions;
+#[cfg(all(test, feature = "_online"))]
+use crate::wallet::test::mock_fail_before_completion_commit;
 #[cfg(feature = "_online")]
 #[cfg(test)]
 use crate::wallet::test::{
@@ -587,6 +590,7 @@ use crate::wallet::utils::{fascia_to_bytes, write_fascia};
 #[cfg(feature = "_online")]
 use crate::{
     api::{
+        forwarder::Forwarder,
         multisig_hub::{
             FileMetadata, FileSource, FileType, InfoResponse, MultisigHubClient,
             OPERATION_TYPES_REQUIRING_SEED, OperationResponse, OperationStatus, OperationType,
@@ -612,14 +616,14 @@ use crate::{
     },
     no_wallet::script_buf_from_recipient_id,
     wallet::utils::{
-        check_proxy, detect_indexer, get_indexer_and_resolver, is_hex_sha256, proxy_max_media,
-        proxy_retention_grace,
+        check_proxy, check_proxy_routed, detect_indexer, get_indexer_and_resolver, is_hex_sha256,
+        proxy_max_media, proxy_retention_grace,
     },
     wallet::{AssignmentsCollection, multisig::RespondToOperation},
 };
 #[cfg(feature = "wallet")]
 use crate::{
-    database::rgb::migrate_rgb_fs_to_db,
+    database::rgb::{check_rgb_stock_holds_assets, load_legacy_rgb_stock, migrate_rgb_fs_to_db},
     database::{
         DbData, DbTxn, RgbLibDatabase, TransportEndpointsByTransfer,
         entities::{
@@ -670,7 +674,7 @@ use crate::{
     error::InternalError,
     keys::{Keys, WitnessVersion},
     wallet::utils::{
-        ACCOUNT, DumbResolver, KEYCHAIN_BTC, KEYCHAIN_RGB, LOG_FILE, PURPOSE,
+        ACCOUNT, DumbResolver, KEYCHAIN_BTC, KEYCHAIN_RGB, KeychainLayout, LOG_FILE, PURPOSE,
         RGB_RUNTIME_DELETING_DIR, RgbStock, adjust_canonicalization, from_str_or_number_mandatory,
         from_str_or_number_optional, get_account_xpubs, get_coin_type, get_descriptors,
         get_descriptors_from_xpubs, hash_bytes, hash_bytes_hex, hash_file, now, parse_address_str,

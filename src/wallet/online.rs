@@ -5,9 +5,9 @@
 use super::*;
 
 /// Signed TX of an outgoing transfer, saved to broadcast it once the transfer is accepted
-const SIGNED_TX_FILE: &str = "signed.tx";
+pub(crate) const SIGNED_TX_FILE: &str = "signed.tx";
 /// Signed PSBT of an outgoing transfer, saved instead of its TX by previous versions
-const SIGNED_PSBT_FILE: &str = "signed.psbt";
+pub(crate) const SIGNED_PSBT_FILE: &str = "signed.psbt";
 /// Signed TX released to a recipient, saved to broadcast it again until the broadcast deadline
 const RECEIVED_SIGNED_TX_FILE: &str = "rcv_signed.tx";
 /// Mark of an outgoing transfer cancelled while ending it, saved to tell so when it's ended again
@@ -117,7 +117,7 @@ fn clean_ack_signed(
 /// List the transfers to an invoice on a recipient proxy (`transfer.list`), signing the request
 /// with the recipient key.
 fn list_invoice_transfers(
-    proxy_url: &str,
+    proxy_client: &ProxyClient,
     invoice_id: &str,
     recipient_seed: &[u8],
 ) -> Result<JsonRpcResponse<HashMap<String, ProxyTransferState>>, Error> {
@@ -128,7 +128,7 @@ fn list_invoice_transfers(
     let timestamp = now().unix_timestamp().to_string();
     let digest = sha256_digest(list_transfers_message(invoice_id, &timestamp).as_bytes());
     let signature = hex::encode(sign_ed25519(&sk, &digest));
-    ProxyClient::new(proxy_url)?.list_transfers(invoice_id, &signature, &timestamp)
+    proxy_client.list_transfers(invoice_id, &signature, &timestamp)
 }
 
 /// Whether the sender proxy knows the operation of `transfer_ids`, registered with the operation
@@ -220,12 +220,12 @@ fn incoming_expired(batch_transfer: &DbBatchTransfer, now: i64) -> bool {
 /// The retention grace advertised by a sender proxy (`retention_grace_secs`), i.e. how long
 /// after an operation expiration it keeps a released signed TX available to the recipients. A
 /// proxy not advertising it is considered to grant none.
-fn sender_proxy_retention_grace(proxy_url: &str) -> Result<u32, Error> {
+fn sender_proxy_retention_grace(proxy_client: &ProxyClient) -> Result<u32, Error> {
     #[cfg(test)]
     if let Some(grace) = mock_retention_grace() {
         return Ok(grace);
     }
-    let res = ProxyClient::new(proxy_url)?.get_info()?;
+    let res = proxy_client.get_info()?;
     if let Some(err) = res.error {
         return Err(map_proxy_error(err));
     }
@@ -276,6 +276,21 @@ fn invoice_expiration_margin() -> u32 {
         return 2 * skew_margin;
     }
     INVOICE_EXPIRATION_MARGIN_SECS
+}
+
+/// The EVM chains a wallet goes online with, by chain ID, and (ERA fork, S2) the ones left out of
+/// the session for an endpoint that failed its check, with the error's text.
+type CheckedEvmChains = (HashMap<u64, EvmChain>, HashMap<u64, (EvmChain, String)>);
+
+/// ERA fork (S2): whether an error of the check of an EVM chain is the endpoint's (down, not an EVM
+/// JSON-RPC server, on another chain, not serving the finalized state), which
+/// `OnlineOptions::defer_unavailable_evm_chains` leaves out of the session, and not the host's
+/// configuration or the client's.
+fn is_evm_endpoint_failure(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::InvalidEvmRpcUrl { .. } | Error::EvmChainIdMismatch { .. } | Error::Network { .. }
+    )
 }
 
 /// The RPC URLs of the given EVM chains, by chain ID.
@@ -495,7 +510,15 @@ pub trait WalletOnline: WalletOffline {
         tx: BdkTransaction,
     ) -> Result<BdkTransaction, Error> {
         let tx = self.broadcast_tx(tx)?;
+        // ERA fork (CC-99): the record half is shared with the completion of an unrecorded spend
+        self.record_broadcast(txn, &tx)?;
+        Ok(tx)
+    }
 
+    // ERA fork (CC-99): what broadcast_signed_tx records once the TX is on the network, split out
+    // of it unchanged so that the completion of an own spend whose record was lost (go_online,
+    // see unrecorded_spends) writes exactly what the broadcast would have written
+    fn record_broadcast(&mut self, txn: &DbTxn, tx: &BdkTransaction) -> Result<(), Error> {
         // apply the broadcast TX into BDK directly so its outputs are immediately visible
         // (revealed change SPKs match without needing a wallet sync)
         let seen_at = now().unix_timestamp() as u64;
@@ -525,7 +548,7 @@ pub trait WalletOnline: WalletOffline {
         // the inputs are spent now, release the reservations of the pending transfer
         txn.del_colored_reserved_txos_by_outpoints(&input_outpoints)?;
 
-        Ok(tx)
+        Ok(())
     }
 
     fn reserve_vanilla_txos(
@@ -1075,7 +1098,7 @@ pub trait WalletOnline: WalletOffline {
             details: s!("invalid operation secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
-        clean_ack_signed(&ProxyClient::new(&sender_proxy)?, &transfer_ids, &sk)
+        clean_ack_signed(&self.proxy_client(&sender_proxy)?, &transfer_ids, &sk)
     }
 
     fn try_fail_batch_transfer(
@@ -1159,6 +1182,24 @@ pub trait WalletOnline: WalletOffline {
                 .is_some()
         {
             return Ok(TryFailBatchTransferOutcome::Refreshed);
+        }
+        // ERA fork: nor an outgoing transfer still Initiated whose TX the indexer knows. A
+        // donation, inflation, burn or link broadcasts in its *_end before the commit that records
+        // it, so a kill in between, or a backup taken before and restored, leaves it Initiated with
+        // its TX on chain: failing it would report as undone a transfer that happened and stop
+        // crediting its change. It is not completed here: calling its *_end again with the signed
+        // PSBT completes it (the broadcast repeats harmlessly). A lookup that fails returns its
+        // error, so nothing is failed.
+        if !batch_transfer.incoming
+            && batch_transfer.status == TransferStatus::Initiated
+            && let Some(txid) = &batch_transfer.txid
+            && self.indexer().get_tx_confirmations(txid)?.is_some()
+        {
+            info!(
+                self.logger(),
+                "TX of an initiated transfer found on-chain, fail denied"
+            );
+            return Ok(TryFailBatchTransferOutcome::Denied);
         }
         let send_cancelled = self.is_send_cancelled(batch_transfer);
         // an outgoing transfer every recipient ACKed has had its TX released: if it's still waiting
@@ -1389,12 +1430,38 @@ pub trait WalletOnline: WalletOffline {
                         continue;
                     }
                 }
-                // expired transfers: the proxy operation has lapsed, no need to revoke released TXs
-                if !matches!(
-                    self.try_fail_batch_transfer(txn, batch_transfer, &db_data, false)?,
-                    TryFailBatchTransferOutcome::Denied
-                ) {
-                    transfers_changed = true;
+                // expired transfers: the proxy operation has lapsed, no need to revoke released TXs.
+                // ERA fork: each attempt in a savepoint of its own (beta.8's with_savepoint). A
+                // transfer the forwarder's policy keeps from failing is left as it was, with
+                // nothing of its attempt kept, and does not keep the others from failing: the call
+                // would otherwise roll all of them back. Only a transfer failed or refreshed is a
+                // change.
+                match txn.with_savepoint(|attempt| {
+                    self.try_fail_batch_transfer(attempt, batch_transfer, &db_data, false)
+                }) {
+                    Err(
+                        e @ (Error::ForwarderRefused { .. } | Error::InvalidForwardTarget { .. }),
+                    ) => {
+                        warn!(
+                            self.logger(),
+                            "Not failing batch transfer {}: {e}", batch_transfer.idx
+                        );
+                    }
+                    // a lookup the indexer fails is skipped too (56e6186; UTEXO's v0.3.0-beta.43-bfa
+                    // skips indexer and network errors here as well), the error unsaid: it can
+                    // name the indexer's URL, which carries the forwarder's session secret in the app
+                    Err(Error::Indexer { .. } | Error::Network { .. }) => {
+                        warn!(
+                            self.logger(),
+                            "Not failing batch transfer {}: the indexer or the network failed",
+                            batch_transfer.idx
+                        );
+                    }
+                    other => {
+                        if !matches!(other?, TryFailBatchTransferOutcome::Denied) {
+                            transfers_changed = true;
+                        }
+                    }
                 }
             }
             // a mint whose lock can't be checked now (e.g. no EVM RPC URL is configured for its
@@ -1418,12 +1485,75 @@ pub trait WalletOnline: WalletOffline {
         })
     }
 
-    fn wallet_specific_consistency_checks(&mut self, _txn: &DbTxn) -> Result<(), Error>;
+    // ERA fork (D63): `excuse_initiated` is whether the check lets through a spend of the own TX of
+    // an outgoing transfer still Initiated, as it does one of a transfer waiting for its
+    // counterparty: when the completion of own spends is off (see check_consistency_inner)
+    fn wallet_specific_consistency_checks(
+        &mut self,
+        _txn: &DbTxn,
+        excuse_initiated: bool,
+    ) -> Result<(), Error>;
 
-    fn check_consistency(&mut self, txn: &DbTxn) -> Result<(), Error> {
+    // ERA fork (CC-99): the upstream verdict on an inconsistency of spent coins, unless the wallet
+    // type can complete its own unrecorded spends (the singlesig Wallet, see unrecorded_spends)
+    fn complete_unrecorded_spends(
+        &mut self,
+        _txn: &DbTxn,
+        details: String,
+    ) -> Result<Vec<CompletedSpend>, Error> {
+        Err(Error::Inconsistency { details })
+    }
+
+    // ERA fork (CC-99): `complete` (OnlineOptions::complete_unrecorded_spends) lets the check
+    // complete own unrecorded spends, which it returns; without it the check is upstream's and
+    // returns nothing
+    fn check_consistency(
+        &mut self,
+        txn: &DbTxn,
+        complete: bool,
+    ) -> Result<Vec<CompletedSpend>, Error> {
         info!(self.logger(), "Doing a consistency check...");
 
-        self.wallet_specific_consistency_checks(txn)?;
+        let result = self.check_consistency_inner(txn, complete);
+        #[cfg(feature = "vss")]
+        {
+            let marker = self
+                .wallet_dir()
+                .join(crate::wallet::vss::VSS_RESTORE_MARKER);
+            match &result {
+                // Attribute the failure to the just-restored backup.
+                Err(Error::Inconsistency { details }) if marker.exists() => {
+                    return Err(Error::RestoredBackupInconsistent {
+                        details: details.clone(),
+                    });
+                }
+                // ERA fork (CC-99): a completion becomes durable only with go_online's commit,
+                // which removes the marker after it
+                Ok(completed) if completed.is_empty() => {
+                    let _ = std::fs::remove_file(marker);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn check_consistency_inner(
+        &mut self,
+        txn: &DbTxn,
+        complete: bool,
+    ) -> Result<Vec<CompletedSpend>, Error> {
+        // ERA fork (D63): with the completion on, a spend of an Initiated transfer's own TX is the
+        // completion's, which moves the transfer on (unrecorded_spends); without it, the check
+        // lets it through, as nothing else would ever let the wallet go online
+        let completed = match self.wallet_specific_consistency_checks(txn, !complete) {
+            Ok(()) => vec![],
+            // ERA fork (CC-99)
+            Err(Error::Inconsistency { details }) if complete => {
+                self.complete_unrecorded_spends(txn, details)?
+            }
+            Err(e) => return Err(e),
+        };
 
         let medias = txn.iter_media()?;
         let media_dir = self.media_dir();
@@ -1436,7 +1566,7 @@ pub trait WalletOnline: WalletOffline {
         }
 
         info!(self.logger(), "Consistency check completed");
-        Ok(())
+        Ok(completed)
     }
 
     fn get_fee_estimation_impl(&self, blocks: u16) -> Result<f64, Error> {
@@ -1446,19 +1576,20 @@ pub trait WalletOnline: WalletOffline {
         self.indexer().fee_estimation(blocks)
     }
 
-    /// The EVM chains to go online with, by chain ID, if the wallet supports bridged assets.
+    /// The EVM chains to go online with, by chain ID, if the wallet supports bridged assets, and
+    /// (ERA fork, S2) the ones left out of the session for an endpoint that failed its check,
+    /// with the error's text, when `OnlineOptions::defer_unavailable_evm_chains` is set.
     ///
     /// Each endpoint is checked to be a working EVM JSON-RPC server on the chain it is
     /// configured for: one on another chain would report meaningless block numbers and locks
     /// for the bridges living on the configured one. It is also checked to serve what confirming
     /// mint locks needs (see [`EvmClient::check_mint_support`]).
-    fn check_evm_chains(
-        &self,
-        online_options: &OnlineOptions,
-    ) -> Result<HashMap<u64, EvmChain>, Error> {
+    fn check_evm_chains(&self, online_options: &OnlineOptions) -> Result<CheckedEvmChains, Error> {
         if !self.supports_schema(&AssetSchema::Bfa) {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), HashMap::new()));
         }
+        // ERA fork: the host's own configuration is checked for every chain before any endpoint
+        // is asked anything, so its mistake fails go_online whatever an endpoint answers
         for (chain_id, evm_chain) in &online_options.evm_chains {
             // with a higher minimum than maximum, no block could be committed to when minting
             if evm_chain.min_mint_lock_blocks > evm_chain.max_mint_lock_blocks {
@@ -1470,25 +1601,102 @@ pub trait WalletOnline: WalletOffline {
                     ),
                 });
             }
-            let evm_rpc_url = &evm_chain.rpc_url;
-            let evm_client = EvmClient::new(evm_rpc_url)?;
-            let actual = evm_client.chain_id().map_err(|e| Error::InvalidEvmRpcUrl {
-                details: e.to_string(),
-            })?;
-            if actual != *chain_id {
-                return Err(Error::EvmChainIdMismatch {
-                    expected: *chain_id,
-                    actual,
-                });
-            }
-            evm_client.check_mint_support()?;
-            debug!(
-                self.logger(),
-                "EVM RPC endpoint for chain ID {chain_id}: {}",
-                evm_client.endpoint()
-            );
         }
-        Ok(online_options.evm_chains.clone())
+        let mut available = HashMap::new();
+        let mut unavailable = HashMap::new();
+        for (chain_id, evm_chain) in &online_options.evm_chains {
+            match self.check_evm_chain(*chain_id, evm_chain) {
+                Ok(()) => {
+                    available.insert(*chain_id, evm_chain.clone());
+                }
+                // ERA fork (S2): an endpoint that is down or answers wrongly is left out of the
+                // session, as if the chain were not configured, instead of failing go_online
+                Err(e)
+                    if online_options.defer_unavailable_evm_chains
+                        && is_evm_endpoint_failure(&e) =>
+                {
+                    warn!(
+                        self.logger(),
+                        "EVM chain ID {chain_id} left out of this session, will retry: {e}"
+                    );
+                    unavailable.insert(*chain_id, (evm_chain.clone(), e.to_string()));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((available, unavailable))
+    }
+
+    /// Check that the endpoint of the EVM chain with the given ID answers, is on that chain and
+    /// serves what confirming mint locks needs (see [`Self::check_evm_chains`]).
+    fn check_evm_chain(&self, chain_id: u64, evm_chain: &EvmChain) -> Result<(), Error> {
+        let evm_client = EvmClient::new(&evm_chain.rpc_url)?;
+        let actual = evm_client.chain_id().map_err(|e| Error::InvalidEvmRpcUrl {
+            details: e.to_string(),
+        })?;
+        if actual != chain_id {
+            return Err(Error::EvmChainIdMismatch {
+                expected: chain_id,
+                actual,
+            });
+        }
+        evm_client.check_mint_support()?;
+        debug!(
+            self.logger(),
+            "EVM RPC endpoint for chain ID {chain_id}: {}",
+            evm_client.endpoint()
+        );
+        Ok(())
+    }
+
+    /// ERA fork (S2): check again the EVM chains left out of the session for an endpoint that
+    /// failed its check (`OnlineOptions::defer_unavailable_evm_chains`), using from now on each one
+    /// whose check passes and keeping the latest error of the others. Never fails: a chain that
+    /// is still unavailable stays left out.
+    fn check_unavailable_evm_chains_impl(&mut self) {
+        let Some(online_data) = self.online_data().as_ref() else {
+            return;
+        };
+        if online_data.unavailable_evm_chains.is_empty() {
+            return;
+        }
+        let mut chains: Vec<(u64, EvmChain)> = online_data
+            .unavailable_evm_chains
+            .iter()
+            .map(|(chain_id, (evm_chain, _))| (*chain_id, evm_chain.clone()))
+            .collect();
+        chains.sort_by_key(|(chain_id, _)| *chain_id);
+        for (chain_id, evm_chain) in chains {
+            let result = self.check_evm_chain(chain_id, &evm_chain);
+            match &result {
+                Ok(()) => info!(
+                    self.logger(),
+                    "EVM chain ID {chain_id} available again, using it"
+                ),
+                Err(e) => debug!(
+                    self.logger(),
+                    "EVM chain ID {chain_id} still unavailable: {e}"
+                ),
+            }
+            let online_data = self
+                .online_data_mut()
+                .as_mut()
+                .expect("checked online above");
+            match result {
+                Ok(()) => {
+                    online_data.unavailable_evm_chains.remove(&chain_id);
+                    online_data
+                        .evm_rpc_urls
+                        .insert(chain_id, evm_chain.rpc_url.clone());
+                    online_data.evm_chains.insert(chain_id, evm_chain);
+                }
+                Err(e) => {
+                    online_data
+                        .unavailable_evm_chains
+                        .insert(chain_id, (evm_chain, e.to_string()));
+                }
+            }
+        }
     }
 
     fn get_online_data(
@@ -1503,7 +1711,7 @@ pub trait WalletOnline: WalletOffline {
             get_indexer_and_resolver(&online_options.indexer_config, self.bitcoin_network())?;
         indexer.populate_tx_cache(self.bdk_wallet());
 
-        let evm_chains = self.check_evm_chains(online_options)?;
+        let (evm_chains, unavailable_evm_chains) = self.check_evm_chains(online_options)?;
 
         let online_data = OnlineData {
             id: online.id,
@@ -1512,21 +1720,81 @@ pub trait WalletOnline: WalletOffline {
             resolver,
             evm_rpc_urls: evm_rpc_urls(&evm_chains),
             evm_chains,
+            // ERA fork (S2)
+            unavailable_evm_chains,
             hub_client: None,
             user_role: None,
             vanilla_sync_lookback: online_options.vanilla_sync_lookback,
             failed_witness_receive_grace_secs: online_options.failed_witness_receive_grace_secs,
             proxy_auth_keys,
+            // ERA fork: set by go_online_impl
+            forwarder: None,
+            completed_spends: vec![],
         };
 
         Ok((online, online_data))
     }
 
+    // ERA fork: drop the online state (indexer, resolver, forwarder, hub client) and with it every
+    // Online handle, which then gets Error::Offline
+    fn go_offline_impl(&mut self) {
+        *self.online_data_mut() = None;
+    }
+
     fn go_online_impl(&mut self, online_options: &OnlineOptions) -> Result<Online, Error> {
+        // ERA fork (CC-99): the report is this call's, so it goes before any way out of it (a
+        // refused forwarder URL or a failed probe of a new indexer leaves the online data in place)
+        if let Some(online_data) = self.online_data_mut().as_mut() {
+            online_data.completed_spends = vec![];
+        }
+        // ERA fork: validated before anything changes. A refused URL leaves a wallet no forwarder
+        // routes as it was; one whose traffic a forwarder carries goes offline instead, as it does
+        // below when the probe of a new indexer fails: its route is the previous session's, whose
+        // port another app may own by now
+        let forwarder = match online_options
+            .forwarder_url
+            .as_deref()
+            .map(|url| Forwarder::new(url).map(|f| f.with_logger(self.logger().clone())))
+            .transpose()
+        {
+            Ok(forwarder) => forwarder,
+            Err(e) => {
+                if self.forwarder().is_some() {
+                    *self.online_data_mut() = None;
+                }
+                return Err(e);
+            }
+        };
+        // ERA fork: a wallet a forwarder routes does not go direct by a go_online that names none
+        // (review N4): that would move its proxy and reject-list traffic off the forwarder
+        // without the host asking for it. It goes offline, as for a refused URL; a host that means
+        // to go direct calls go_offline first.
+        if forwarder.is_none() && self.forwarder().is_some() {
+            *self.online_data_mut() = None;
+            return Err(Error::InvalidForwarderUrl {
+                details: s!(
+                    "a wallet a forwarder routes goes direct only after go_offline, not by a \
+                     go_online without forwarder_url"
+                ),
+            });
+        }
+        // ERA fork: a forwarder before or after this call (see the probe of a new indexer URL)
+        let routed = forwarder.is_some() || self.forwarder().is_some();
         let online = if let Some(online_data) = self.online_data().as_ref() {
             let online = Online { id: online_data.id };
             if online_data.indexer_config != online_options.indexer_config {
-                let (online, online_data) = self.get_online_data(online_options)?;
+                let (online, online_data) = match self.get_online_data(online_options) {
+                    Ok(online_data) => online_data,
+                    // ERA fork: where a forwarder carries the traffic, the last indexer URL is a
+                    // route of the forwarder's last session, whose port may belong to another
+                    // app by now. Rather than stay online on it, as upstream does, go offline:
+                    // the last Online handle then gets Error::Offline.
+                    Err(e) if routed => {
+                        *self.online_data_mut() = None;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 *self.online_data_mut() = Some(online_data);
                 info!(self.logger(), "Went online with new indexer");
                 online
@@ -1540,16 +1808,39 @@ pub trait WalletOnline: WalletOffline {
                     vanilla_sync_lookback,
                     failed_witness_receive_grace_secs,
                     proxy_auth_keys,
-                    evm_chains: _, // checked and returned by check_evm_chains below
+                    evm_chains: _,    // checked and returned by check_evm_chains below
+                    forwarder_url: _, // ERA fork: validated above, applied after every branch
+                    complete_unrecorded_spends: _, // ERA fork (CC-99): only used during this call
+                    defer_unavailable_evm_chains: _, // ERA fork (S2): read by check_evm_chains
                 } = online_options;
-                let proxy_auth_keys = parse_proxy_auth_keys(proxy_auth_keys)?;
-                let evm_chains = self.check_evm_chains(online_options)?;
+                // ERA fork: a refused option goes offline when routed, as every other failure of
+                // this call does (review N4)
+                let proxy_auth_keys = match parse_proxy_auth_keys(proxy_auth_keys) {
+                    Ok(keys) => keys,
+                    Err(e) if routed => {
+                        *self.online_data_mut() = None;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let (evm_chains, unavailable_evm_chains) =
+                    match self.check_evm_chains(online_options) {
+                        Ok(checked) => checked,
+                        // ERA fork: as for a new indexer below the forwarder's last session: the
+                        // EVM RPC URLs are routes of the forwarder too
+                        Err(e) if routed => {
+                            *self.online_data_mut() = None;
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    };
                 let online_data = self.online_data_mut().as_mut().unwrap();
                 online_data.vanilla_sync_lookback = *vanilla_sync_lookback;
                 online_data.failed_witness_receive_grace_secs = *failed_witness_receive_grace_secs;
                 online_data.proxy_auth_keys = proxy_auth_keys;
                 online_data.evm_rpc_urls = evm_rpc_urls(&evm_chains);
                 online_data.evm_chains = evm_chains;
+                online_data.unavailable_evm_chains = unavailable_evm_chains;
                 online
             }
         } else {
@@ -1557,14 +1848,53 @@ pub trait WalletOnline: WalletOffline {
             *self.online_data_mut() = Some(online_data);
             online
         };
+        // ERA fork: every branch above that did not return leaves online data in place, and the
+        // forwarder follows the latest call, including one that keeps the indexer
+        let online_data = self
+            .online_data_mut()
+            .as_mut()
+            .expect("online data was set above");
+        online_data.forwarder = forwarder;
 
         if !online_options.skip_consistency_check {
             let txn = self.database().begin_transaction()?;
-            self.check_consistency(&txn)?;
+            let completed =
+                self.check_consistency(&txn, online_options.complete_unrecorded_spends)?;
+            // ERA fork (CC-99): a completion is a wallet operation, recorded as every *_end records
+            // one; with nothing completed this is upstream's check
+            if !completed.is_empty() {
+                self.update_backup_info(&txn, false)?;
+                #[cfg(test)]
+                if mock_fail_before_completion_commit() {
+                    return Err(Error::Internal {
+                        details: s!("simulated failure before the completion commit"),
+                    });
+                }
+            }
             self.persist_and_commit(txn)?;
+            if !completed.is_empty() {
+                self.completion_committed(completed);
+            }
         }
 
         Ok(online)
+    }
+
+    // ERA fork (CC-99): after the commit that made a completion durable
+    fn completion_committed(&mut self, completed: Vec<CompletedSpend>) {
+        #[cfg(feature = "vss")]
+        {
+            // the copy restored from a VSS backup is consistent now
+            let marker = self
+                .wallet_dir()
+                .join(crate::wallet::vss::VSS_RESTORE_MARKER);
+            let _ = std::fs::remove_file(marker);
+        }
+        self.trigger_auto_backup();
+        self.online_data_mut()
+            .as_mut()
+            .expect("online data was set by go_online")
+            .completed_spends = completed;
     }
 
     /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
@@ -1573,7 +1903,7 @@ pub trait WalletOnline: WalletOffline {
         let Some(txid) = &batch_transfer.txid else {
             return Ok(false);
         };
-        let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
+        let tx = self.get_signed_tx(&self.get_transfer_dir(txid), txid)?;
         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
         Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
             wallet_tx.chain_position.is_confirmed()
@@ -1623,21 +1953,34 @@ pub trait WalletOnline: WalletOffline {
 
     /// The signed TX of an outgoing transfer, read from its signed PSBT for a transfer created by
     /// a previous version.
-    fn get_signed_tx(&self, transfer_dir: &Path) -> Result<BdkTransaction, Error> {
+    ///
+    /// ERA fork (to report upstream): the file must hold the TX `txid` names, else
+    /// [`Error::InvalidPsbt`]. Another one (a misplaced or restored file) would be broadcast,
+    /// spending coins this transfer never reserved, its fascia consumed as if that TX were its
+    /// witness, or, read to tell whether the transfer's inputs were spent elsewhere, fail a transfer
+    /// whose own TX can still confirm.
+    fn get_signed_tx(&self, transfer_dir: &Path, txid: &str) -> Result<BdkTransaction, Error> {
         let tx_file = transfer_dir.join(SIGNED_TX_FILE);
-        if tx_file.exists() {
+        let tx: BdkTransaction = if tx_file.exists() {
             let invalid = |e: String| Error::Internal {
                 details: format!("invalid signed TX: {e}"),
             };
             let tx_bytes = hex::decode(fs::read_to_string(tx_file)?.trim())
                 .map_err(|e| invalid(e.to_string()))?;
-            return bdk_wallet::bitcoin::consensus::encode::deserialize(&tx_bytes)
-                .map_err(|e| invalid(e.to_string()));
+            bdk_wallet::bitcoin::consensus::encode::deserialize(&tx_bytes)
+                .map_err(|e| invalid(e.to_string()))?
+        } else {
+            let psbt_str = fs::read_to_string(transfer_dir.join(SIGNED_PSBT_FILE))?;
+            Psbt::from_str(&psbt_str)?
+                .extract_tx()
+                .map_err(InternalError::from)?
+        };
+        if tx.compute_txid().to_string() != txid {
+            return Err(Error::InvalidPsbt {
+                details: s!("the signed TX of this transfer is for another TX"),
+            });
         }
-        let psbt_str = fs::read_to_string(transfer_dir.join(SIGNED_PSBT_FILE))?;
-        Ok(Psbt::from_str(&psbt_str)?
-            .extract_tx()
-            .map_err(InternalError::from)?)
+        Ok(tx)
     }
 
     /// Verify a downloaded blob against its expected plaintext hash, first decrypting it with the
@@ -1771,7 +2114,7 @@ pub trait WalletOnline: WalletOffline {
         let sk = ed25519_from_seed(&seed);
         let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
         let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(sender_proxy)?;
+        let proxy_client = self.proxy_client(sender_proxy)?;
         let res = proxy_client.post_ack(transfer_id, ack, &sig)?;
         if let Some(err) = res.error {
             return Err(map_proxy_error(err));
@@ -1971,7 +2314,7 @@ pub trait WalletOnline: WalletOffline {
                 if media_path.exists() {
                     continue;
                 }
-                let proxy_client = ProxyClient::new(&data.proxy_url)?;
+                let proxy_client = self.proxy_client(&data.proxy_url)?;
                 let media_id = proxy_derived.media_id(&digest);
                 let media_res = proxy_client.get_media(&data.transfer_id, &media_id)?;
                 #[cfg(test)]
@@ -2009,7 +2352,7 @@ pub trait WalletOnline: WalletOffline {
         proxy_url: &str,
         transfer_id: String,
     ) -> Result<GetConsignmentResponse, Error> {
-        let proxy_client = ProxyClient::new(proxy_url)?;
+        let proxy_client = self.proxy_client(proxy_url)?;
         let consignment_res = proxy_client.get_consignment(&transfer_id);
         if consignment_res.is_err() || consignment_res.as_ref().unwrap().result.as_ref().is_none() {
             debug!(
@@ -2254,6 +2597,8 @@ pub trait WalletOnline: WalletOffline {
             evm_rpc_urls: self.evm_rpc_urls(),
             // going online checks the chain of every configured EVM RPC endpoint
             evm_chains_checked: true,
+            // ERA fork: every reject list the wallet reads goes through its forwarder
+            forwarder: self.forwarder(),
         };
         let (reject_list, invalid) = RejectList::resolve(&resolver, source).inspect_err(|e| {
             if let Error::NoEvmRpcUrl { chain_id } = e {
@@ -2413,7 +2758,7 @@ pub trait WalletOnline: WalletOffline {
             && donation_tx.is_none()
             && !mint_consignment
         {
-            let grace = sender_proxy_retention_grace(&data.sender_proxy)?;
+            let grace = sender_proxy_retention_grace(&self.proxy_client(&data.sender_proxy)?)?;
             if grace < min_sender_retention_grace() {
                 warn!(
                     self.logger(),
@@ -3055,7 +3400,7 @@ pub trait WalletOnline: WalletOffline {
                         );
                         Self::release_transfer_data(
                             self.logger(),
-                            &te.endpoint,
+                            self.proxy_client(&te.endpoint),
                             &transfer_id,
                             &recipient_seed,
                             true,
@@ -3141,7 +3486,7 @@ pub trait WalletOnline: WalletOffline {
                             }
                             Self::release_transfer_data(
                                 self.logger(),
-                                &te.endpoint,
+                                self.proxy_client(&te.endpoint),
                                 &transfer_id,
                                 &recipient_seed,
                                 true,
@@ -3384,7 +3729,10 @@ pub trait WalletOnline: WalletOffline {
         invoice_id: &str,
         recipient_seed: &[u8],
     ) -> Option<Vec<(String, ProxyTransferState)>> {
-        let transfers = match list_invoice_transfers(proxy_url, invoice_id, recipient_seed) {
+        let listing = self
+            .proxy_client(proxy_url)
+            .and_then(|client| list_invoice_transfers(&client, invoice_id, recipient_seed));
+        let transfers = match listing {
             Ok(res) => match (res.result, res.error) {
                 (Some(transfers), None) => transfers,
                 (_, err) => {
@@ -3457,7 +3805,11 @@ pub trait WalletOnline: WalletOffline {
             if tte.kind != TransportEndpointKind::RecipientProxy {
                 continue;
             }
-            let res = list_invoice_transfers(&te.endpoint, &invoice_id, recipient_seed);
+            let res = list_invoice_transfers(
+                &self.proxy_client(&te.endpoint)?,
+                &invoice_id,
+                recipient_seed,
+            );
             let nothing_pending = match res {
                 Ok(res) => match (res.result, res.error) {
                     (Some(transfers), None) => transfers
@@ -3542,12 +3894,19 @@ pub trait WalletOnline: WalletOffline {
         recipient_seed: &[u8],
         delete: bool,
     ) {
-        let proxy_url = proxy_url.to_string();
+        // ERA fork: the client is built here, on the wallet's route, as the callback has no wallet
+        let proxy_client = self.proxy_client(proxy_url);
         let transfer_id = transfer_id.to_string();
         let recipient_seed = recipient_seed.to_vec();
         let logger = self.logger().clone();
         txn.on_commit(move || {
-            Self::release_transfer_data(&logger, &proxy_url, &transfer_id, &recipient_seed, delete);
+            Self::release_transfer_data(
+                &logger,
+                proxy_client,
+                &transfer_id,
+                &recipient_seed,
+                delete,
+            );
         });
     }
 
@@ -3555,9 +3914,12 @@ pub trait WalletOnline: WalletOffline {
     /// (`transfer.retrieved`), also freeing its invoice quota slot if `delete` is set
     /// (`transfer.delete`). Failures are only logged, as the proxy deletes the data anyway once the
     /// invoice expires.
+    ///
+    /// ERA fork: takes the client, as `proxy_client` returns it, rather than the URL of the proxy:
+    /// with no wallet at hand it could only build one that bypasses the forwarder.
     fn release_transfer_data(
         logger: &Logger,
-        proxy_url: &str,
+        proxy_client: Result<ProxyClient, Error>,
         transfer_id: &str,
         recipient_seed: &[u8],
         delete: bool,
@@ -3577,7 +3939,7 @@ pub trait WalletOnline: WalletOffline {
             transfer_retrieved_message(transfer_id)
         };
         let signature = hex::encode(sign_ed25519(&sk, &sha256_digest(message.as_bytes())));
-        let res = ProxyClient::new(proxy_url).and_then(|client| {
+        let res = proxy_client.and_then(|client| {
             if delete {
                 client.delete_transfer(transfer_id, &signature)
             } else {
@@ -4761,8 +5123,14 @@ pub trait WalletOnline: WalletOffline {
                 details: s!("invalid operation secret key"),
             })?;
         let sk = ed25519_from_seed(&seed);
-        let proxy_client = ProxyClient::new(&sender_proxy)?;
-        let ack_res = get_ack_signed(&proxy_client, &transfer_ids, &sk)?;
+        let proxy_client = self.proxy_client(&sender_proxy)?;
+        // ERA fork: a sender proxy that fails to answer with the ACKs (the request failing, an
+        // error of the proxy's own, no result) does not keep a send whose TX is on chain waiting
+        // (see complete_on_chain_or)
+        let ack_res = match get_ack_signed(&proxy_client, &transfer_ids, &sk) {
+            Ok(ack_res) => ack_res,
+            Err(e) => return self.complete_on_chain_or(txn, batch_transfer, e),
+        };
         debug!(self.logger(), "ACK get response: {:?}", ack_res);
         if let Some(err) = ack_res.error {
             // the sender proxy no longer knows the operation (e.g. it dropped its data): the ACKs
@@ -4771,7 +5139,9 @@ pub trait WalletOnline: WalletOffline {
             // broadcast deadline has passed on the proxy's clock too, past which the proxy never
             // hands out a TX even if it recovers the operation and recipients stop broadcasting
             // it (v1.0-changes-spec.md 6.2)
-            check_get_ack_error(err)?;
+            if let Err(e) = check_get_ack_error(err) {
+                return self.complete_on_chain_or(txn, batch_transfer, e);
+            }
             return self
                 .settle_untrusted_batch(
                     txn,
@@ -4781,9 +5151,12 @@ pub trait WalletOnline: WalletOffline {
                 )
                 .map(Some);
         }
-        let ack_data = ack_res.result.ok_or_else(|| Error::Proxy {
-            details: s!("missing ack.get result"),
-        })?;
+        let Some(ack_data) = ack_res.result else {
+            let e = Error::Proxy {
+                details: s!("missing ack.get result"),
+            };
+            return self.complete_on_chain_or(txn, batch_transfer, e);
+        };
 
         for asset_transfer_data in batch_transfer_data.asset_transfers_data.iter_mut() {
             for transfer in asset_transfer_data.transfers.iter_mut() {
@@ -4881,7 +5254,29 @@ pub trait WalletOnline: WalletOffline {
         batch_transfer: &DbBatchTransfer,
         transfers: &[DbTransfer],
     ) -> Result<Option<DbBatchTransfer>, Error> {
+        // ERA fork: a NACK fails the batch, unless its TX is on chain already (a kill between the
+        // broadcast below and the commit of its refresh, and a proxy that answers the next poll
+        // with a NACK): the transfer happened. Mined, it completes as beta.8 completes one whose
+        // TX a recipient broadcast; still in the mempool, the batch keeps waiting (review N1): a
+        // TX that may yet leave every mempool must neither be failed nor completed into a
+        // WaitingConfirmations that a TX the indexer forgot never leaves. A lookup that fails
+        // fails this refresh.
         if transfers.iter().any(|t| t.ack == Some(false)) {
+            if let Some(txid) = &batch_transfer.txid {
+                match self.indexer().get_tx_confirmations(txid)? {
+                    Some(confirmations) if confirmations > 0 => {
+                        return Ok(Some(self.broadcast_batch(txn, batch_transfer)?));
+                    }
+                    Some(_) => {
+                        info!(
+                            self.logger(),
+                            "NACKed transfer whose TX is in the mempool: waiting for it to confirm"
+                        );
+                        return Ok(None);
+                    }
+                    None => {}
+                }
+            }
             return Ok(Some(
                 self.fail_batch_transfer(txn, batch_transfer)
                     .map_err(|e| match e {
@@ -4922,6 +5317,15 @@ pub trait WalletOnline: WalletOffline {
         let released = transfers.iter().all(|t| t.ack_signature.is_some());
         let now = now().unix_timestamp();
         if !released && batch_transfer.is_expired(now) {
+            // ERA fork (to report upstream): unless its TX is on chain already. The DB can say
+            // "waiting for ACKs" with the TX broadcast: a kill between the broadcast below and the
+            // commit of this refresh, or a backup taken before the broadcast and restored. That
+            // transfer happened; failing it would stop crediting its change. It completes as the
+            // released case below does (broadcast_batch, the broadcast repeated harmlessly). A
+            // lookup that fails fails this refresh, and the next one asks again.
+            if let Some(updated) = self.complete_batch_if_tx_on_chain(txn, batch_transfer)? {
+                return Ok(Some(updated));
+            }
             debug!(
                 self.logger(),
                 "Transfer expired before broadcast, failing it instead of broadcasting"
@@ -4976,7 +5380,7 @@ pub trait WalletOnline: WalletOffline {
             .as_ref()
             .expect("batch transfer should have a TXID");
         let transfer_dir = self.get_transfers_dir().join(txid);
-        let signed_tx = self.get_signed_tx(&transfer_dir)?;
+        let signed_tx = self.get_signed_tx(&transfer_dir, txid)?;
         let mut stock = self.rgb_stock(txn)?;
         let fascia = read_fascia(&transfer_dir.join(FASCIA_FILE))?;
         self.broadcast_and_update_rgb(txn, &mut stock, signed_tx, fascia)?;
@@ -5016,6 +5420,54 @@ pub trait WalletOnline: WalletOffline {
             "Failing a transfer past its broadcast deadline as {reason}: its TX can still be broadcast if it was released"
         );
         self.fail_batch_transfer(txn, batch_transfer)
+    }
+
+    /// ERA fork (to report upstream): the sender proxy failed to answer `ack.get` with the ACKs of
+    /// a send waiting for its counterparty: the request failed (the proxy or the forwarder down,
+    /// an answer that is not JSON-RPC, the forwarder's refusal), the proxy answered an error that
+    /// does not mean it lost the operation (on UTEXO's signet sandbox, 25.11.2026, its own
+    /// database error "no such column: fetched"), or an answer with neither a result nor an
+    /// error. Upstream returns that error and the send keeps waiting, while a recipient that
+    /// ACKed got the TX released and may have broadcast it: the sender then waits for ACKs it
+    /// cannot read until the transfer expires, and only `fail_transfers` past the expiration finds
+    /// the TX and completes it.
+    ///
+    /// So the TX is looked up first, as when the proxy lost the operation
+    /// ([`Self::settle_untrusted_batch`], `v1.0-changes-spec.md` 6.2): if the indexer knows the
+    /// transfer's own TXID (mempool included), the transfer completes through
+    /// [`Self::complete_batch_if_tx_on_chain`] (the stored signed TX is checked against that TXID
+    /// before it is broadcast again); if not, the proxy's error is returned as before and the next
+    /// refresh asks again. Nothing here fails a transfer.
+    ///
+    /// A lookup (or the repeated broadcast) the indexer or the network fails returns the proxy's
+    /// error too, the indexer's text unsaid: it can name the indexer's URL, which carries the
+    /// forwarder's session secret in the app. A completion that fails otherwise once the TX is
+    /// known (the stored signed TX refused, the RGB state) returns its own error, as for the other
+    /// callers of [`Self::complete_batch_if_tx_on_chain`].
+    fn complete_on_chain_or(
+        &mut self,
+        txn: &DbTxn,
+        batch_transfer: &DbBatchTransfer,
+        proxy_error: Error,
+    ) -> Result<Option<DbBatchTransfer>, Error> {
+        match self.complete_batch_if_tx_on_chain(txn, batch_transfer) {
+            Ok(Some(updated)) => {
+                warn!(
+                    self.logger(),
+                    "The sender proxy failed ack.get ({proxy_error}), but the TX is on-chain: completed"
+                );
+                Ok(Some(updated))
+            }
+            Ok(None) => Err(proxy_error),
+            Err(Error::Indexer { .. } | Error::Network { .. }) => {
+                info!(
+                    self.logger(),
+                    "The sender proxy failed ack.get and the indexer or the network failed the TX lookup: waiting"
+                );
+                Err(proxy_error)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Complete an outgoing batch transfer waiting for its counterparty if its TX is on-chain
@@ -5521,7 +5973,7 @@ pub trait WalletOnline: WalletOffline {
         if batch_transfer.broadcast_deadline.is_none()
             && let Some(deadline) = broadcast_deadline(
                 res.expires_at.as_deref(),
-                sender_proxy_retention_grace(&sender_proxy)?,
+                sender_proxy_retention_grace(&self.proxy_client(&sender_proxy)?)?,
                 batch_transfer.expiration,
             )
         {
@@ -5599,6 +6051,13 @@ pub trait WalletOnline: WalletOffline {
                 .retain(|t| batch_transfers_ids.contains(&t.idx));
         };
         db_data.batch_transfers.retain(|t| t.waiting());
+
+        // ERA fork (S2): an incoming transfer may need an EVM chain left out of the session (the
+        // mint locks of a received BFA asset are confirmed on it): check those chains again first,
+        // so that one back is used by this refresh
+        if db_data.batch_transfers.iter().any(|t| t.incoming) {
+            self.check_unavailable_evm_chains_impl();
+        }
 
         let mut refresh_result = HashMap::new();
         for transfer in &db_data.batch_transfers {
@@ -6733,6 +7192,8 @@ pub trait WalletOnline: WalletOffline {
             let mut found_valid = false;
             // the error of the last endpoint that refused to create the transfer, if any
             let mut refusal = None;
+            // ERA fork: the forwarder's first refusal, the error if no endpoint takes the post
+            let mut refused = None;
             for transport_endpoint in recipient.transport_endpoints.iter_mut() {
                 if transport_endpoint.transport_type != TransportType::JsonRpc
                     || !transport_endpoint.usable
@@ -6748,13 +7209,17 @@ pub trait WalletOnline: WalletOffline {
                     self.logger(),
                     "Posting consignment for recipient ID: {recipient_id}"
                 );
-                let proxy_client = ProxyClient::new(&proxy_url)?;
+                let proxy_client = self.proxy_client(&proxy_url)?;
 
                 // skip a proxy that would refuse some of the media after the consignment is posted,
                 // or that doesn't tell how many it accepts (unreachable or invalid max_media)
                 if media_count > 0 {
-                    let max_media = proxy_client
-                        .get_info()
+                    let info = proxy_client.get_info();
+                    // ERA fork
+                    if let Err(e @ Error::ForwarderRefused { .. }) = &info {
+                        refused.get_or_insert_with(|| e.clone());
+                    }
+                    let max_media = info
                         .ok()
                         .and_then(|res| res.result)
                         .as_ref()
@@ -6792,6 +7257,11 @@ pub trait WalletOnline: WalletOffline {
                         continue;
                     }
                     Err(e @ Error::ProxyCannotChange { .. }) => return Err(e),
+                    // ERA fork
+                    Err(e @ Error::ForwarderRefused { .. }) => {
+                        refused.get_or_insert(e);
+                        continue;
+                    }
                     Err(_) => continue,
                 }
 
@@ -6837,7 +7307,11 @@ pub trait WalletOnline: WalletOffline {
                 break;
             }
             if !found_valid {
-                return Err(refusal.unwrap_or(Error::NoValidTransportEndpoint));
+                // ERA fork: a forwarder's refusal says why no endpoint took the consignment (it is
+                // what can change: the forwarder's allowlist, the user's consent)
+                return Err(refused
+                    .or(refusal)
+                    .unwrap_or(Error::NoValidTransportEndpoint));
             }
         }
 
@@ -7578,19 +8052,44 @@ pub trait WalletOnline: WalletOffline {
     /// usable, contacting each distinct endpoint once, however many recipients share it, and refuse
     /// a proxy recipient with none.
     fn check_recipients_transport_endpoints<'a>(
+        &self,
         recipients: impl IntoIterator<Item = &'a mut LocalRecipient>,
     ) -> Result<(), Error> {
         let mut usable_endpoints: HashMap<String, bool> = HashMap::new();
+        // ERA fork: the forwarder's refusal of an endpoint, by endpoint
+        let mut refusals: HashMap<String, Error> = HashMap::new();
         for local_recipient in recipients {
             if local_recipient.transport_endpoints.is_empty() {
                 continue;
             }
             for transport_endpoint in &mut local_recipient.transport_endpoints {
-                transport_endpoint.usable = *usable_endpoints
-                    .entry(transport_endpoint.endpoint.clone())
-                    .or_insert_with(|| check_proxy(&transport_endpoint.endpoint).is_ok());
+                let endpoint = transport_endpoint.endpoint.clone();
+                if let Some(usable) = usable_endpoints.get(&endpoint) {
+                    transport_endpoint.usable = *usable;
+                    continue;
+                }
+                let probe = self.check_proxy_endpoint(&endpoint);
+                // ERA fork: an endpoint the forwarder may not be given fails the send, a refusal
+                // is kept
+                match &probe {
+                    Err(e @ Error::InvalidForwardTarget { .. }) => return Err(e.clone()),
+                    Err(e @ Error::ForwarderRefused { .. }) => {
+                        refusals.insert(endpoint.clone(), e.clone());
+                    }
+                    _ => {}
+                }
+                transport_endpoint.usable = probe.is_ok();
+                usable_endpoints.insert(endpoint, transport_endpoint.usable);
             }
             if !local_recipient.transport_endpoints.iter().any(|t| t.usable) {
+                // ERA fork: a forwarder's refusal says why no endpoint is usable (the first)
+                if let Some(refused) = local_recipient
+                    .transport_endpoints
+                    .iter()
+                    .find_map(|t| refusals.get(&t.endpoint))
+                {
+                    return Err(refused.clone());
+                }
                 return Err(Error::InvalidTransportEndpoints {
                     details: s!("no valid transport endpoints"),
                 });
@@ -7954,7 +8453,7 @@ pub trait WalletOnline: WalletOffline {
 
         // whether the transport endpoints are usable is checked once all the recipients have
         // passed the checks that need no network
-        Self::check_recipients_transport_endpoints(local_recipients.values_mut().flatten())?;
+        self.check_recipients_transport_endpoints(local_recipients.values_mut().flatten())?;
 
         let receive_ids: Vec<String> = recipient_map
             .values()
@@ -8027,7 +8526,8 @@ pub trait WalletOnline: WalletOffline {
                         for lte in lr.transport_endpoints.iter().filter(|e| e.usable) {
                             // a proxy that cannot be asked is skipped, as another one may still
                             // have the invoice available
-                            let result = match ProxyClient::new(&lte.endpoint)
+                            let result = match self
+                                .proxy_client(&lte.endpoint)
                                 .and_then(|c| c.check_invoices(std::slice::from_ref(&invoice_id)))
                             {
                                 Ok(res) => res.result,
@@ -8227,9 +8727,10 @@ pub trait WalletOnline: WalletOffline {
                     })?;
             let sender_proxy_url =
                 self.convert_transport_endpoint_url(sender_transport_endpoint)?;
-            let retention_grace = sender_proxy_retention_grace(&sender_proxy_url)?;
+            let retention_grace =
+                sender_proxy_retention_grace(&self.proxy_client(&sender_proxy_url)?)?;
             broadcast_deadline = Some(expiration.saturating_add(i64::from(retention_grace)));
-            let proxy_client = ProxyClient::new(&sender_proxy_url)?;
+            let proxy_client = self.proxy_client(&sender_proxy_url)?;
             let transfer_ids: Vec<String> = transfer_data.keys().cloned().collect();
             let expiration = expiration.to_string();
             // only needed by proxies with proxy-level authentication enabled
@@ -9044,7 +9545,7 @@ pub trait WalletOnline: WalletOffline {
             self.parse_recipient(&recipient, schema, chainnet, 1, &operation_sk, now_ts, true)?;
         witness_recipients.extend(witness_output);
         local_recipients.push(local_recipient);
-        Self::check_recipients_transport_endpoints(&mut local_recipients)?;
+        self.check_recipients_transport_endpoints(&mut local_recipients)?;
 
         // the lock commits to this operation's ID, so it can only be included after the latest
         // external chain block: refuse a block to commit to (see RGB_METADATA_BEFORE_BLOCK)
@@ -9458,6 +9959,9 @@ pub trait RgbWalletOpsOnline: RgbWalletOpsOffline + WalletOnline {
             self.update_backup_info(&txn, false)?;
         }
         self.persist_and_commit(txn)?;
+        if outcome.transfers_changed {
+            self.trigger_auto_backup();
+        }
         info!(self.logger(), "Fail transfers completed");
         if outcome.cannot_fail {
             return Err(Error::CannotFailBatchTransfer);
@@ -9537,6 +10041,9 @@ pub trait RgbWalletOpsOnline: RgbWalletOpsOffline + WalletOnline {
             self.update_backup_info(&txn, false)?;
         }
         self.persist_and_commit(txn)?;
+        if res.transfers_changed() {
+            self.trigger_auto_backup();
+        }
         info!(self.logger(), "Refresh completed");
         Ok(res)
     }

@@ -59,6 +59,16 @@ pub(crate) struct WalletManifest {
     pub(crate) account_xpub_vanilla: String,
     pub(crate) account_xpub_colored: String,
     pub(crate) vanilla_keychain: u8,
+    // keychain layout overrides; None = rgb-lib default for the network. Stored only when they
+    // differ from the default so manifests of default-layout wallets stay byte-identical. Kept
+    // flat and snake_case rather than flattening KeychainLayoutOverrides, which the camel_case
+    // feature renames: a manifest must read the same whichever build wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) colored_keychain: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) colored_coin_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vanilla_coin_type: Option<u32>,
     pub(crate) master_fingerprint: String,
     pub(crate) witness_version: WitnessVersion,
 }
@@ -77,6 +87,18 @@ impl WalletManifest {
             account_xpub_vanilla: keys.account_xpub_vanilla.clone(),
             account_xpub_colored: keys.account_xpub_colored.clone(),
             vanilla_keychain: keys.vanilla_keychain.unwrap_or(KEYCHAIN_BTC),
+            colored_keychain: keys
+                .keychain_layout
+                .colored_keychain
+                .filter(|k| *k != KEYCHAIN_RGB),
+            colored_coin_type: keys
+                .keychain_layout
+                .colored_coin_type
+                .filter(|c| *c != get_coin_type(&wallet_data.bitcoin_network, true)),
+            vanilla_coin_type: keys
+                .keychain_layout
+                .vanilla_coin_type
+                .filter(|c| *c != get_coin_type(&wallet_data.bitcoin_network, false)),
             master_fingerprint: keys.master_fingerprint.clone(),
             witness_version: keys.witness_version,
         }
@@ -150,6 +172,9 @@ impl WalletManifest {
             master_fingerprint,
             witness_version,
             vanilla_keychain,
+            colored_keychain,
+            colored_coin_type,
+            vanilla_coin_type,
             account_xpub_colored,
             account_xpub_vanilla,
             address_reuse_vanilla,
@@ -178,6 +203,11 @@ impl WalletManifest {
                 account_xpub_vanilla: self.account_xpub_vanilla,
                 account_xpub_colored: self.account_xpub_colored,
                 vanilla_keychain: Some(self.vanilla_keychain),
+                keychain_layout: KeychainLayoutOverrides {
+                    colored_keychain: self.colored_keychain,
+                    colored_coin_type: self.colored_coin_type,
+                    vanilla_coin_type: self.vanilla_coin_type,
+                },
                 master_fingerprint: self.master_fingerprint,
                 mnemonic,
                 witness_version: self.witness_version,
@@ -245,6 +275,10 @@ pub struct WalletInternals {
     pub(crate) bdk_pending: Arc<Mutex<ChangeSet>>,
     #[cfg(feature = "_online")]
     pub(crate) online_data: Option<OnlineData>,
+    #[cfg(feature = "vss")]
+    pub(crate) vss_client: Option<Arc<super::vss::VssBackupClient>>,
+    #[cfg(feature = "vss")]
+    pub(crate) auto_backup_in_progress: Arc<std::sync::atomic::AtomicBool>,
     // Drop other fields before releasing ownership; this does not wait for SQLite worker cleanup.
     pub(crate) _directory_lock: fs::File,
 }
@@ -291,12 +325,13 @@ pub(crate) fn setup_rgb(
     let txn = database.begin_transaction()?;
     let mut stock = RgbStock::new(&txn);
     let known_schemas = stock.schemata()?;
-    if known_schemas.len() < NUM_KNOWN_SCHEMAS {
-        let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
-        for schema in supported_schemas {
-            if !known.contains(&SchemaId::from(schema)) {
-                schema.import_schema_definition(&mut stock)?;
-            }
+    // ERA fork: upstream looks for the missing ones only while the stock knows fewer schemas than
+    // NUM_KNOWN_SCHEMAS. The IDs of the superseded ones stay in the stock, so a wallet that knew
+    // all five when IFA and BFA got new IDs (beta.9) would never be given the new two
+    let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
+    for schema in supported_schemas {
+        if !known.contains(&SchemaId::from(schema)) {
+            schema.import_schema_definition(&mut stock)?;
         }
     }
     txn.commit()?;
@@ -535,6 +570,27 @@ pub(crate) fn setup_bdk<P: AsRef<Path>>(
     Ok(bdk_wallet)
 }
 
+/// ERA fork (review S1/S2): the refusal of a wallet whose RGB state cannot be opened, reported
+/// against the backup on a wallet just restored from a VSS backup, as the consistency check
+/// attributes an inconsistency. The kind goes along: a format change reads the same as a torn
+/// backup (see [`Error::rgb_stock_damage`]).
+pub(crate) fn rgb_state_refusal(_wallet_dir: &Path, e: Error) -> Error {
+    #[cfg(feature = "vss")]
+    if let Error::RgbStockDamaged { details, kind } = &e
+        && _wallet_dir
+            .join(crate::wallet::vss::VSS_RESTORE_MARKER)
+            .exists()
+    {
+        return Error::RestoredBackupInconsistent {
+            details: format!(
+                "{}{kind}): {details}",
+                crate::error::RESTORED_RGB_STATE_PREFIX
+            ),
+        };
+    }
+    e
+}
+
 // Never delete the lockfile: another opener could otherwise lock a different inode.
 pub(crate) fn lock_wallet_dir(
     data_dir: &str,
@@ -742,6 +798,25 @@ pub trait WalletCore {
         &self.internals().wallet_dir
     }
 
+    fn database_arc(&self) -> &Arc<RgbLibDatabase> {
+        &self.internals().database
+    }
+
+    #[cfg(feature = "vss")]
+    fn vss_client(&self) -> &Option<Arc<super::vss::VssBackupClient>> {
+        &self.internals().vss_client
+    }
+
+    #[cfg(feature = "vss")]
+    fn set_vss_client(&mut self, client: Option<Arc<super::vss::VssBackupClient>>) {
+        self.internals_mut().vss_client = client;
+    }
+
+    #[cfg(feature = "vss")]
+    fn auto_backup_in_progress(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.internals().auto_backup_in_progress
+    }
+
     #[cfg(feature = "_online")]
     fn online_data(&self) -> &Option<OnlineData> {
         &self.internals().online_data
@@ -750,6 +825,33 @@ pub trait WalletCore {
     #[cfg(feature = "_online")]
     fn online_data_mut(&mut self) -> &mut Option<OnlineData> {
         &mut self.internals_mut().online_data
+    }
+
+    // ERA fork: the forwarder set by go_online, if any (OnlineOptions::forwarder_url)
+    #[cfg(feature = "_online")]
+    fn forwarder(&self) -> Option<&Forwarder> {
+        self.online_data()
+            .as_ref()
+            .and_then(|online_data| online_data.forwarder.as_ref())
+    }
+
+    // ERA fork: wallet code reaches an RGB proxy only through the helpers below, which take the
+    // route from the wallet's own online data, so no call site chooses it; the wallet's reject
+    // lists come from reject_list_resolver (online.rs), which passes the same forwarder.
+    // era.yml fails on any other construction of these clients or of the proxy check.
+    // (in WalletCore, not WalletOnline: since the proxy protocol v1.0 an offline receive reserves its
+    // invoice on the proxy too)
+    #[cfg(feature = "_online")]
+    fn proxy_client(&self, proxy_url: &str) -> Result<ProxyClient, Error> {
+        ProxyClient::new_routed(proxy_url, self.forwarder())
+    }
+
+    // ERA fork: see proxy_client; utils::check_proxy on this wallet's route (crate-internal, as
+    // the server info it returns)
+    #[cfg(feature = "_online")]
+    #[allow(private_interfaces)]
+    fn check_proxy_endpoint(&self, proxy_url: &str) -> Result<ServerInfoResponse, Error> {
+        check_proxy_routed(proxy_url, self.forwarder())
     }
 
     #[cfg(feature = "_online")]
@@ -992,6 +1094,34 @@ pub trait WalletCore {
         spks
     }
 
+    /// ERA fork: the colored scripts this wallet watches for a payment from outside it, until
+    /// one comes. None by default; the singlesig wallet watches the addresses
+    /// `get_colored_address` handed out and those the host asked `sync_colored_payments` about,
+    /// in this process.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn watched_colored_spks(&self) -> Vec<ScriptBuf> {
+        Vec::new()
+    }
+
+    /// ERA fork: of `watched`, the scripts no TX has paid yet, which is all a sync asks about.
+    /// A paid one is never asked about again, confirmed or not: the indexer answers a script with
+    /// the TXs spending from it too, and once its UTXO is the wallet's an own spend of it (one
+    /// whose record was lost among them) would reach BDK that way.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn colored_spks_still_watched(&self, watched: &HashSet<ScriptBuf>) -> Vec<ScriptBuf> {
+        let spk_index = self.bdk_wallet().spk_index();
+        watched
+            .iter()
+            .filter(|spk| match spk_index.index_of_spk((*spk).clone()) {
+                Some((KeychainKind::External, index)) => {
+                    !spk_index.is_used(KeychainKind::External, *index)
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    }
+
     #[cfg(feature = "_online")]
     fn sync_bdk_and_db_txos(
         &mut self,
@@ -1020,7 +1150,15 @@ pub trait WalletCore {
 
         #[cfg(any(feature = "electrum", feature = "esplora"))]
         {
-            self.sync_bdk_via_requests(options, &pending_witness_scripts)?;
+            // ERA fork (CC-99)
+            let left_out = match options {
+                SyncOptions {
+                    keychain: SyncKeychain::Colored,
+                    strategy: SyncStrategy::FastSync,
+                } => self.spks_of_open_spends(txn)?,
+                _ => HashSet::new(),
+            };
+            self.sync_bdk_via_requests(options, &pending_witness_scripts, &left_out)?;
             self.finish_sync(txn, options, include_spent, &pending_witness_scripts)
         }
     }
@@ -1043,6 +1181,66 @@ pub trait WalletCore {
         }
         debug!(self.logger(), "Synced");
         Ok(())
+    }
+
+    /// ERA fork (CC-99): the scripts of the unspent colored coins that a spend begun and not
+    /// recorded yet stands on: the inputs of a transfer still pending, or coins reserved for a
+    /// drain or another vanilla TX.
+    ///
+    /// A fast sync leaves them out of the scripts it asks about to see whether an unconfirmed
+    /// payment was replaced. The indexer answers a script with the TXs spending from it too, and
+    /// the spend may have reached it with its answer lost: BDK would learn it here, and once it
+    /// left the mempool every `go_online` would refuse ([`Error::UnrecordedSpendUnseen`]). They
+    /// are asked about again once the spend is recorded, failed or aborted. A payment replaced
+    /// meanwhile makes the spend fail when it is broadcast, and `go_online` scans every script.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn spks_of_open_spends(&self, txn: &DbTxn) -> Result<HashSet<ScriptBuf>, Error> {
+        let unspent: Vec<DbTxo> = txn
+            .iter_txos()?
+            .into_iter()
+            .filter(|t| t.exists && !t.spent)
+            .collect();
+        let inputs: Vec<DbColoring> = txn
+            .get_colorings_by_txo_idxs(unspent.iter().map(|t| t.idx).collect())?
+            .into_iter()
+            .filter(|c| c.r#type == ColoringType::Input)
+            .collect();
+        let mut coins: HashSet<BdkOutPoint> = txn
+            .iter_reserved_txos()?
+            .into_iter()
+            .map(BdkOutPoint::from)
+            .collect();
+        if !inputs.is_empty() {
+            let pending: HashSet<i32> = txn
+                .iter_batch_transfers()?
+                .into_iter()
+                .filter(|b| b.status.pending())
+                .map(|b| b.idx)
+                .collect();
+            let pending: HashSet<i32> = txn
+                .iter_asset_transfers()?
+                .into_iter()
+                .filter(|a| pending.contains(&a.batch_transfer_idx))
+                .map(|a| a.idx)
+                .collect();
+            let spending: HashSet<i32> = inputs
+                .into_iter()
+                .filter(|c| pending.contains(&c.asset_transfer_idx))
+                .map(|c| c.txo_idx)
+                .collect();
+            coins.extend(
+                unspent
+                    .into_iter()
+                    .filter(|t| spending.contains(&t.idx))
+                    .map(BdkOutPoint::from),
+            );
+        }
+        let spk_index = self.bdk_wallet().spk_index();
+        Ok(coins
+            .into_iter()
+            .filter_map(|o| spk_index.txout(o))
+            .map(|(_, txout)| txout.script_pubkey.clone())
+            .collect())
     }
 
     /// The SPKs of `keychain` paid by an unconfirmed TX that spends no output of this wallet,
@@ -1110,8 +1308,13 @@ pub trait WalletCore {
             .full_txs()
             .filter(|tx| !canonical_txids.contains(&tx.txid))
             .filter(|tx| {
-                // the last time the TX was in the mempool, or dropped from it
-                let last_known = Ord::max(tx.last_seen, tx_graph.get_last_evicted(tx.txid));
+                // the last time the TX was in the mempool, or dropped from it. ERA fork (L4b): a
+                // payment the host had forgotten is dropped until mined, a time that never
+                // passes: its last sighting counts
+                let last_evicted = tx_graph
+                    .get_last_evicted(tx.txid)
+                    .filter(|t| *t != DROPPED_UNTIL_MINED);
+                let last_known = Ord::max(tx.last_seen, last_evicted);
                 last_known.is_some_and(|t| now.saturating_sub(t) <= DROPPED_TX_WATCH_SECS)
             })
             .collect();
@@ -1152,6 +1355,8 @@ pub trait WalletCore {
         &mut self,
         options: SyncOptions,
         pending_witness_scripts: &HashMap<String, WatchedWitnessScript>,
+        // ERA fork (CC-99): see spks_of_open_spends
+        left_out: &HashSet<ScriptBuf>,
     ) -> Result<(), Error> {
         let kc = options.keychain.keychain();
         let latest_checkpoint = self.bdk_wallet().latest_checkpoint();
@@ -1187,16 +1392,21 @@ pub trait WalletCore {
                                 .map(|s| ScriptBuf::from_hex(s).expect("valid script")),
                         );
                         spks.extend(self.unconfirmed_colored_spks());
+                        // ERA fork: payments from outside to the addresses handed out
+                        spks.extend(self.watched_colored_spks());
                     }
                     SyncKeychain::Vanilla { lookback } => {
                         spks.extend(self.fast_sync_vanilla_spks(lookback));
                     }
                 }
                 // checked, as the payer can replace them before they confirm
-                let expected_spk_txids = self.incoming_unconfirmed_spk_txids(kc);
+                let mut expected_spk_txids = self.incoming_unconfirmed_spk_txids(kc);
+                expected_spk_txids.retain(|(spk, _)| !left_out.contains(spk));
                 spks.extend(expected_spk_txids.iter().map(|(spk, _)| spk.clone()));
                 // watched, to see their TX again if the indexer reports it again
-                spks.extend(self.non_canonical_txs_spks(kc));
+                let mut dropped_spks = self.non_canonical_txs_spks(kc);
+                dropped_spks.retain(|spk| !left_out.contains(spk));
+                spks.extend(dropped_spks);
                 let request = SyncRequest::builder()
                     .chain_tip(latest_checkpoint)
                     .spks(spks)
@@ -1305,6 +1515,34 @@ pub trait WalletCore {
             }
             txn.del_txo(txo.idx)?;
         }
+        Ok(())
+    }
+
+    /// ERA fork: ask the indexer about `spks`, colored scripts of this wallet, and record the
+    /// colored UTXOs it reports there (`Wallet::sync_colored_payments`). Records only: never marks
+    /// a row spent, as the public `sync`'s orphan reconcile does.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn sync_colored_spks(&mut self, txn: &DbTxn, spks: Vec<ScriptBuf>) -> Result<(), Error> {
+        debug!(
+            self.logger(),
+            "Syncing {} watched colored scripts...",
+            spks.len()
+        );
+        let request = SyncRequest::builder()
+            .chain_tip(self.bdk_wallet().latest_checkpoint())
+            .spks(spks);
+        let update: Update = self.indexer().sync(request)?.into();
+        // beta.8 persists BDK's changes with the caller's commit (persist_and_commit)
+        self.bdk_wallet_mut()
+            .apply_update(update)
+            .map_err(|e| Error::FailedBdkSync {
+                details: e.to_string(),
+            })?;
+        // as a colored sync does (finish_sync): a payment to a pending witness script is the
+        // witness receive's, flagged as such
+        let pending_witness_scripts = self.reconcile_pending_witness(txn)?;
+        self.update_db_colored_txos_from_bdk(txn, false, &pending_witness_scripts)?;
+        debug!(self.logger(), "Synced");
         Ok(())
     }
 

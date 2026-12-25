@@ -7,11 +7,16 @@
 //!
 //! All timestamps are absolute Unix timestamps in seconds, UTC
 
-use super::*;
+use super::{
+    forwarder::{FORWARD_KIND_RGB_PROXY, Forwarder},
+    *,
+};
 
 pub struct ProxyClient {
     client: RestClient,
     base_url: String,
+    // ERA fork: when set, requests go to this loopback forwarder instead of base_url
+    forwarder: Option<Forwarder>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -399,14 +404,42 @@ pub(crate) fn map_proxy_error(err: JsonRpcError) -> Error {
 
 impl ProxyClient {
     pub(crate) fn new(base_url: &str) -> Result<Self, Error> {
-        let client = RestClient::builder()
+        let client = rest_client_builder()?
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT))
             .timeout(Duration::from_secs(READ_WRITE_TIMEOUT))
             .build()?;
         Ok(Self {
             client,
             base_url: base_url.to_string(),
+            forwarder: None,
         })
+    }
+
+    /// ERA fork: [`Self::new`] without a forwarder, otherwise a client that sends every request
+    /// meant for `base_url` to `forwarder` (see [`Forwarder`]).
+    pub(crate) fn new_routed(base_url: &str, forwarder: Option<&Forwarder>) -> Result<Self, Error> {
+        let Some(forwarder) = forwarder else {
+            return Self::new(base_url);
+        };
+        Ok(Self {
+            client: forwarder.client()?,
+            base_url: base_url.to_string(),
+            forwarder: Some(forwarder.clone()),
+        })
+    }
+
+    // ERA fork: every request starts here, so none can bypass the forwarder
+    fn post(&self) -> Result<reqwest::blocking::RequestBuilder, Error> {
+        match &self.forwarder {
+            None => Ok(self.client.post(&self.base_url)),
+            Some(forwarder) => forwarder.request(
+                &self.client,
+                reqwest::Method::POST,
+                &self.base_url,
+                FORWARD_KIND_RGB_PROXY,
+                Self::req_err,
+            ),
+        }
     }
 
     fn req_err(e: impl std::fmt::Display) -> Error {
@@ -430,14 +463,10 @@ impl ProxyClient {
             id: None,
             params,
         };
-        self.client
-            .post(&self.base_url)
-            .header(CONTENT_TYPE, JSON)
-            .json(&body)
-            .send()
-            .map_err(Self::req_err)?
-            .json::<JsonRpcResponse<R>>()
-            .map_err(Self::req_err)
+        self.send(
+            self.post()?.header(CONTENT_TYPE, JSON).json(&body),
+            &mut false,
+        )
     }
 
     fn call_multipart<R: serde::de::DeserializeOwned>(
@@ -469,20 +498,39 @@ impl ProxyClient {
             .text("id", "null")
             .text("params", params_json)
             .part("file", file);
-        self.client
-            .post(&self.base_url)
-            .multipart(form)
-            .send()
-            .map_err(|e| {
-                if !e.is_connect() {
-                    *maybe_received = true;
-                }
-                Self::req_err(e)
-            })
-            .and_then(|res| {
+        self.send(self.post()?.multipart(form), maybe_received)
+    }
+
+    // ERA fork: every request is sent and read here. Through a forwarder, its refusal is
+    // Error::ForwarderRefused, any other answer is read as the proxy's, as upstream reads it, and
+    // an error names the proxy, not the forwarder.
+    //
+    // `maybe_received` is upstream's (see call_multipart_tracked). A forwarder that refuses a
+    // request has not relayed it, so a refusal leaves it untouched, and so does a forwarder that
+    // cannot be connected to. Any other answer sets it: a forwarder that failed to relay a request
+    // cannot tell whether the proxy got it.
+    fn send<R: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        maybe_received: &mut bool,
+    ) -> Result<JsonRpcResponse<R>, Error> {
+        let req_err = |e: reqwest::Error| match &self.forwarder {
+            None => Self::req_err(e),
+            Some(_) => Self::req_err(Forwarder::scrub(e, &self.base_url)),
+        };
+        let response = request.send().map_err(|e| {
+            if !e.is_connect() {
                 *maybe_received = true;
-                res.json::<JsonRpcResponse<R>>().map_err(Self::req_err)
-            })
+            }
+            req_err(e)
+        })?;
+        if let Some(forwarder) = &self.forwarder
+            && let Some(refusal) = forwarder.refusal(&response, &self.base_url)
+        {
+            return Err(refusal);
+        }
+        *maybe_received = true;
+        response.json::<JsonRpcResponse<R>>().map_err(req_err)
     }
 
     pub(crate) fn get_info(&self) -> Result<JsonRpcResponse<ServerInfoResponse>, Error> {

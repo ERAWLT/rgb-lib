@@ -214,6 +214,20 @@ pub enum Error {
     #[error("Fingerprint mismatch")]
     FingerprintMismatch,
 
+    /// ERA fork: the forwarder of `OnlineOptions::forwarder_url` refused to carry a request
+    /// (status 403 with an `X-Era-Forward-Refused` header and an `X-Era-Forward-Session` header
+    /// naming the path of the forwarder's URL).
+    ///
+    /// This is the forwarder's policy speaking, not the target: the same request gets the same
+    /// answer until something changes on the forwarder's side (its allowlist, a user's consent).
+    #[error("Forwarder refused the request for {target}: {reason}")]
+    ForwarderRefused {
+        /// The URL the request was meant for, as sent in `X-Era-Forward-Target`
+        target: String,
+        /// The value of the forwarder's `X-Era-Forward-Refused` header
+        reason: String,
+    },
+
     /// A proxy payload, decrypted if it was encrypted, doesn't match its expected hash
     #[error("Hash mismatch")]
     HashMismatch,
@@ -463,6 +477,13 @@ pub enum Error {
         details: String,
     },
 
+    /// The requested keychain layout (coin types and keychain indexes) is invalid
+    #[error("Invalid keychain layout: {details}")]
+    InvalidKeychainLayout {
+        /// Error details
+        details: String,
+    },
+
     /// The contract that is linked from or to cannot be linked
     #[error("Contract {contract_id} cannot be linked: {details}")]
     InvalidLinkedContract {
@@ -603,6 +624,27 @@ pub enum Error {
     /// The provided vanilla keychain is invalid
     #[error("Invalid vanilla keychain")]
     InvalidVanillaKeychain,
+
+    /// The provided forwarder URL is invalid (it must be plain http to a loopback IP literal, with
+    /// a path)
+    #[error("Invalid forwarder URL: {details}")]
+    InvalidForwarderUrl {
+        /// Error details
+        details: String,
+    },
+
+    /// ERA fork: a URL a request would be forwarded for (a transport endpoint, a reject-list URL)
+    /// carries userinfo or a fragment, so it is not sent to the forwarder of
+    /// `OnlineOptions::forwarder_url` at all.
+    ///
+    /// Such a URL comes from a counterparty's invoice or an asset contract, and userinfo can put
+    /// a trusted-looking name before the real host (`https://known.host@other.host/`). No request
+    /// is made.
+    #[error("Invalid forward target: {details}")]
+    InvalidForwardTarget {
+        /// Error details
+        details: String,
+    },
 
     /// Invalid witness version
     #[error("Invalid witness version: {witness_version}")]
@@ -894,11 +936,58 @@ pub enum Error {
         details: String,
     },
 
+    /// The consistency check failed on a wallet that was just restored from a VSS backup,
+    /// meaning the backup itself is inconsistent or older than other wallet state
+    ///
+    /// ERA fork (review S1/S2): with the `vss` feature this also comes from `Wallet::new`, not
+    /// only from `go_online`: a wallet whose restore marker is still there and whose RGB state
+    /// cannot be opened gets this instead of [`Error::RgbStockDamaged`], with `details`
+    /// `RGB state (<kind>): <details>`, the kind and the details of that error
+    /// ([`Error::rgb_stock_damage`] reads the kind back). That refusal is not a verdict on the
+    /// backup: a legacy stock may be intact and written by another version of rgb-ops, and then
+    /// a newer backup fails the same way, so the advice of this error's message to restore one
+    /// does not apply (see [`Error::RgbStockDamaged`]).
+    #[error(
+        "The restored VSS backup is inconsistent ({details}). The backup is likely stale or was \
+         taken mid-operation; restore a newer backup or recover from the original wallet data."
+    )]
+    RestoredBackupInconsistent {
+        /// Error details
+        details: String,
+    },
+
     /// Error during RGB inspection
     #[error("Error during RGB inspection: {details}")]
     RgbInspection {
         /// Error details
         details: String,
+    },
+
+    /// ERA fork (review S1/S2): the wallet's RGB state cannot be opened, and the wallet is
+    /// refused rather than opened without it.
+    ///
+    /// From `Wallet::new`, for:
+    /// - a legacy filesystem stock (`rgb/stash.dat`, `state.dat`, `index.dat`, written by an
+    ///   rgb-lib before the stock moved into the database) that does not load or convert: a file
+    ///   missing (some but not all three, or none in a wallet that was set up), cut short, longer
+    ///   than its content, not decoding, or a legacy index that does not place an operation. It
+    ///   is checked before the wallet's database or BDK files are opened, so nothing in the
+    ///   wallet directory has been written and `rgb/` is left as it was;
+    /// - a stock in the database that misses the contract of an asset the database lists (an
+    ///   `rgb/` that vanished before its migration, or a database edited by hand). This is
+    ///   checked after the database is opened, so its schema migrations have run.
+    ///
+    /// Files written by another version of rgb-ops fail the same way while being intact. A host
+    /// keeps the directory; it may replace it with a backup only when it can rule out a format
+    /// change. A file the system refuses to read (permissions) is `IO`, not this. There is no
+    /// integrity check: a legacy file that still decodes is accepted as it is.
+    #[error("The wallet's RGB state cannot be opened ({kind}): {details}")]
+    RgbStockDamaged {
+        /// Which file or contract, and how
+        details: String,
+        /// One of the codes of [`RgbStockDamage`]: a hint for diagnostics, not a way to tell a
+        /// format change from damage (random corruption reads as `cut_short` too)
+        kind: String,
     },
 
     /// The send was cancelled at an earlier attempt to end it: a consignment could not be posted
@@ -965,6 +1054,38 @@ pub enum Error {
     UnsupportedAddressReuse {
         /// Error details
         details: String,
+    },
+
+    /// ERA fork (CC-99): a colored spend this wallet recorded, which the indexer knows, cannot be
+    /// completed by `go_online` (`OnlineOptions::complete_unrecorded_spends`).
+    ///
+    /// Nothing of this spend was written, and the database is unchanged. With `stash-refused`,
+    /// spends of the same `go_online` consumed before this one may stay in the stash (the state
+    /// of an operation that stopped after its consume, S2 in the fork's `ERA.md`), which the next
+    /// `go_online` skips. The same wallet state gives the same answer, so retrying does not help;
+    /// `reason` ([`UnrecordedSpendReason`]) says what is in the way.
+    #[error("Cannot complete a spend recorded by this wallet (TX {txid}): {reason}")]
+    UnrecordedSpend {
+        /// ID of the spending transaction
+        txid: String,
+        /// Why it cannot be completed, one of the codes of [`UnrecordedSpendReason`]
+        reason: String,
+        /// The batch transfer that recorded the spend (`None` for a drain, or when several records
+        /// name the transaction)
+        batch_transfer_idx: Option<i32>,
+    },
+
+    /// ERA fork (CC-99): the wallet's view of the chain has its coins spent by a transaction this
+    /// wallet recorded, but the indexer answers that it does not know that transaction.
+    ///
+    /// Nothing was written. The indexer may be lagging, or the transaction may have left every
+    /// mempool after the wallet applied it locally; a later `go_online` can succeed.
+    #[error("The indexer does not know a spend recorded by this wallet (TX {txid})")]
+    UnrecordedSpendUnseen {
+        /// ID of the spending transaction
+        txid: String,
+        /// The batch transfer that recorded the spend (`None` for a drain)
+        batch_transfer_idx: Option<i32>,
     },
 
     /// The backup version is not supported
@@ -1034,6 +1155,37 @@ pub enum Error {
         path: String,
     },
 
+    /// VSS authentication failed
+    #[error("VSS authentication failed: {details}")]
+    VssAuth {
+        /// Error details
+        details: String,
+    },
+
+    /// VSS backup not found on server
+    #[error("VSS backup not found")]
+    VssBackupNotFound,
+
+    /// ERA fork: the VSS server marks the backup as unencrypted, and the restore expects an
+    /// encrypted one (encryption is enabled in its config, the default). Only decrypting
+    /// authenticates a backup: an unencrypted one could be anything the server likes.
+    #[error("The VSS backup is not encrypted")]
+    VssBackupUnencrypted,
+
+    /// VSS server communication error
+    #[error("VSS error: {details}")]
+    VssError {
+        /// Error details
+        details: String,
+    },
+
+    /// VSS version conflict (concurrent modification)
+    #[error("VSS version conflict: {details}")]
+    VssVersionConflict {
+        /// Error details
+        details: String,
+    },
+
     /// The specified wallet directory already exists
     #[error("The specified wallet directory already exists: {path}")]
     WalletDirAlreadyExists {
@@ -1075,6 +1227,222 @@ pub enum Error {
     /// The provided password is incorrect
     #[error("The provided password is incorrect")]
     WrongPassword,
+}
+
+// ERA fork (CC-99): what `details` of an Inconsistency ends with when the consistency check
+// refused to complete an unrecorded spend
+const INCONSISTENCY_REASON_PREFIX: &str = "; reason=";
+
+// ERA fork (review S1/S2): what `details` of a RestoredBackupInconsistent starts with when
+// `Wallet::new` could not open the RGB state of a wallet just restored from a VSS backup
+pub(crate) const RESTORED_RGB_STATE_PREFIX: &str = "RGB state (";
+
+impl Error {
+    /// ERA fork (CC-99): why the consistency check of `go_online` with
+    /// `OnlineOptions::complete_unrecorded_spends` refused, as [`Error::Inconsistency`] or
+    /// [`Error::RestoredBackupInconsistent`], to complete this wallet's spends.
+    ///
+    /// `None` for every other error, and for an inconsistency found without that option or by a
+    /// check other than the one of spent coins.
+    pub fn inconsistency_reason(&self) -> Option<InconsistencyReason> {
+        match self {
+            Error::Inconsistency { details } | Error::RestoredBackupInconsistent { details } => {
+                let (_, code) = details.rsplit_once(INCONSISTENCY_REASON_PREFIX)?;
+                InconsistencyReason::from_code(code)
+            }
+            _ => None,
+        }
+    }
+
+    /// ERA fork (review S1/S2): how the RGB state failed to open, from [`Error::RgbStockDamaged`]
+    /// or from the [`Error::RestoredBackupInconsistent`] that `Wallet::new` returns for it on a
+    /// wallet just restored from a VSS backup (`details` starting `RGB state (<kind>): `).
+    ///
+    /// `None` for every other error, including a restored backup that failed the consistency
+    /// check at `go_online`.
+    pub fn rgb_stock_damage(&self) -> Option<RgbStockDamage> {
+        match self {
+            Error::RgbStockDamaged { kind, .. } => RgbStockDamage::from_code(kind),
+            Error::RestoredBackupInconsistent { details } => {
+                let (kind, _) = details
+                    .strip_prefix(RESTORED_RGB_STATE_PREFIX)?
+                    .split_once("): ")?;
+                RgbStockDamage::from_code(kind)
+            }
+            _ => None,
+        }
+    }
+
+    // ERA fork (CC-99): the inconsistency the completion refuses with, the upstream details
+    // followed by the spending TXs and the reason; online only, as is the completion
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    pub(crate) fn unrecorded_inconsistency(
+        details: String,
+        spenders: &[String],
+        reason: InconsistencyReason,
+    ) -> Self {
+        Error::Inconsistency {
+            details: format!(
+                "{details}; spenders: {spenders:?}{INCONSISTENCY_REASON_PREFIX}{}",
+                reason.code()
+            ),
+        }
+    }
+}
+
+/// ERA fork (review S1/S2): how the RGB state failed to open (the `kind` of
+/// [`Error::RgbStockDamaged`]). A diagnostic hint only: every kind can come from files another
+/// version of rgb-ops wrote as well as from damage. The codes are those of the fork's file stock
+/// (CC-101), which the bridge already maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RgbStockDamage {
+    /// A legacy stock file missing (some but not all three, or all three in a wallet that was set
+    /// up), or the contract of an asset missing from the stock
+    Missing,
+    /// A legacy file that runs out of bytes before its content ends
+    CutShort,
+    /// A legacy file with bytes after its content
+    Trailing,
+    /// A legacy file whose content does not decode, or a legacy stock that does not convert
+    Undecodable,
+    /// A legacy stock file that is not a regular file, or `rgb` that is not a directory (a
+    /// symbolic link is neither)
+    NotAFile,
+}
+
+impl RgbStockDamage {
+    /// The stable code of the kind.
+    pub fn code(&self) -> &'static str {
+        match self {
+            RgbStockDamage::Missing => "missing",
+            RgbStockDamage::CutShort => "cut_short",
+            RgbStockDamage::Trailing => "trailing",
+            RgbStockDamage::Undecodable => "undecodable",
+            RgbStockDamage::NotAFile => "not_a_file",
+        }
+    }
+
+    /// The kind with this code, if any.
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            RgbStockDamage::Missing,
+            RgbStockDamage::CutShort,
+            RgbStockDamage::Trailing,
+            RgbStockDamage::Undecodable,
+            RgbStockDamage::NotAFile,
+        ]
+        .into_iter()
+        .find(|k| k.code() == code)
+    }
+
+    /// The error for this kind of refusal.
+    #[cfg(feature = "wallet")]
+    pub(crate) fn error(self, details: String) -> Error {
+        Error::RgbStockDamaged {
+            details,
+            kind: self.code().to_string(),
+        }
+    }
+}
+
+/// ERA fork (CC-99): why coins of this wallet that its view of the chain has spent could not be
+/// attributed to a spend this wallet can complete (see [`Error::inconsistency_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InconsistencyReason {
+    /// A coin is spent by a transaction this wallet has no record of: another install of the
+    /// wallet spent it, or this copy is older than the operation that did
+    SpenderNotRecorded,
+    /// A coin has no spender in the wallet's view of the chain: the transaction that created it
+    /// was replaced or reorganized away, and the coin holds something (an allocation, a blind or
+    /// witness receive, a reservation), or a transfer of this wallet still in play names that
+    /// transaction, or the wallet's view of the chain never had it. An empty coin of a transaction
+    /// that view had and no longer holds, which no such transfer names, is not refused but marked
+    /// as not existing (CC-115, the fork's `ERA.md`, section 9)
+    NoCanonicalSpender,
+    /// A colored output of a spend this wallet recorded was spent by a transaction it has no
+    /// record of
+    LaterSpendUnrecorded,
+}
+
+impl InconsistencyReason {
+    /// The stable code of the reason.
+    pub fn code(&self) -> &'static str {
+        match self {
+            InconsistencyReason::SpenderNotRecorded => "spender-not-recorded",
+            InconsistencyReason::NoCanonicalSpender => "no-canonical-spender",
+            InconsistencyReason::LaterSpendUnrecorded => "later-spend-unrecorded",
+        }
+    }
+
+    /// The reason with this code, if any.
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            InconsistencyReason::SpenderNotRecorded,
+            InconsistencyReason::NoCanonicalSpender,
+            InconsistencyReason::LaterSpendUnrecorded,
+        ]
+        .into_iter()
+        .find(|r| r.code() == code)
+    }
+}
+
+/// ERA fork (CC-99): why a spend this wallet recorded, which the indexer knows, cannot be
+/// completed (the `reason` of [`Error::UnrecordedSpend`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnrecordedSpendReason {
+    /// The transfer that recorded it is `Failed`
+    TransferFailed,
+    /// The transfer that recorded it is in a status that is committed together with its spent
+    /// inputs (`WaitingConfirmations`, `Settled`), or the drain that recorded it is no longer
+    /// pending
+    UnexpectedStatus,
+    /// More than one record names the transaction
+    RecordAmbiguous,
+    /// The record is of an operation the completion does not handle (an inflation, a burn, a link,
+    /// or a vanilla transaction other than a drain)
+    RecordKindUnsupported,
+    /// The transfer's saved data (`transfers/<txid>/`) is missing or cannot be read
+    TransferDataMissing,
+    /// The transfer's saved data or reservations do not match the transaction
+    RecordMismatch,
+    /// The RGB stash refused the transfer's state transitions
+    StashRefused,
+    /// Reserved for the fork's series on UTEXO's `-bfa` bases, never produced on this one: the
+    /// batch belongs to an operation of UTEXO's own flows (a color-prepare or PSBT operation),
+    /// which completes it itself
+    ExternalOperation,
+}
+
+impl UnrecordedSpendReason {
+    /// The stable code of the reason.
+    pub fn code(&self) -> &'static str {
+        match self {
+            UnrecordedSpendReason::TransferFailed => "transfer-failed",
+            UnrecordedSpendReason::UnexpectedStatus => "unexpected-status",
+            UnrecordedSpendReason::RecordAmbiguous => "record-ambiguous",
+            UnrecordedSpendReason::RecordKindUnsupported => "record-kind-unsupported",
+            UnrecordedSpendReason::TransferDataMissing => "transfer-data-missing",
+            UnrecordedSpendReason::RecordMismatch => "record-mismatch",
+            UnrecordedSpendReason::StashRefused => "stash-refused",
+            UnrecordedSpendReason::ExternalOperation => "external-operation",
+        }
+    }
+
+    /// The reason with this code, if any.
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            UnrecordedSpendReason::TransferFailed,
+            UnrecordedSpendReason::UnexpectedStatus,
+            UnrecordedSpendReason::RecordAmbiguous,
+            UnrecordedSpendReason::RecordKindUnsupported,
+            UnrecordedSpendReason::TransferDataMissing,
+            UnrecordedSpendReason::RecordMismatch,
+            UnrecordedSpendReason::StashRefused,
+            UnrecordedSpendReason::ExternalOperation,
+        ]
+        .into_iter()
+        .find(|r| r.code() == code)
+    }
 }
 
 #[cfg(feature = "_validation")]

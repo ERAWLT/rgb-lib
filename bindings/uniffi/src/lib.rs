@@ -27,7 +27,7 @@ use rgb_lib::{
         ConsignmentValidation as RgbLibConsignmentValidation, Cosigner as CosignerData,
         DatabaseType, EmbeddedMedia, EvmChain, HubInfo, IndexerConfig as RgbLibIndexerConfig,
         IndexerProtocol, InflateBeginResult, InflateDetails, InitOperationResult,
-        Invoice as RgbLibInvoice, InvoiceData as RgbLibInvoiceData, LinkBeginResult, LinkDetails,
+        Invoice as RgbLibInvoice, InvoiceData as RgbLibInvoiceData, KeychainLayoutOverrides, LinkBeginResult, LinkDetails,
         Media, Metadata as RgbLibMetadata, MintBeginResult, MintDetails, MultisigKeys,
         MultisigOnlineOptions, MultisigVotingStatus as RgbLibMultisigVotingStatus,
         MultisigWallet as RgbLibMultisigWallet, Online, OnlineOptions as RgbLibOnlineOptions,
@@ -93,6 +93,10 @@ pub struct OnlineOptions {
     pub failed_witness_receive_grace_secs: u32,
     pub proxy_auth_keys: HashMap<String, String>,
     pub evm_chains: HashMap<u64, EvmChain>,
+    // ERA fork
+    pub forwarder_url: Option<String>,
+    pub complete_unrecorded_spends: bool,
+    pub defer_unavailable_evm_chains: bool,
 }
 impl From<OnlineOptions> for RgbLibOnlineOptions {
     fn from(orig: OnlineOptions) -> Self {
@@ -103,6 +107,9 @@ impl From<OnlineOptions> for RgbLibOnlineOptions {
             failed_witness_receive_grace_secs: orig.failed_witness_receive_grace_secs,
             proxy_auth_keys: orig.proxy_auth_keys,
             evm_chains: orig.evm_chains,
+            forwarder_url: orig.forwarder_url,
+            complete_unrecorded_spends: orig.complete_unrecorded_spends,
+            defer_unavailable_evm_chains: orig.defer_unavailable_evm_chains,
         }
     }
 }

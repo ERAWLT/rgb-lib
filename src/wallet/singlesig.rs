@@ -10,6 +10,28 @@ use super::*;
 /// genesis of about 8MB (IFA), so this covers them with room for bigger future ones.
 pub(crate) const MAX_CONTRACT_SIZE: u64 = 16 * 1024 * 1024;
 
+/// Overrides of the keychain layout of a singlesig wallet: the coin type of each side's account
+/// and the keychain of the colored side. Every field left `None` keeps rgb-lib's default for the
+/// wallet network. The vanilla keychain is [`SinglesigKeys::vanilla_keychain`].
+///
+/// A host whose signer only exports the standard BIP-86 account can put both sides under that
+/// account: set both coin types to the standard one and give the two sides distinct keychains
+/// (`colored_keychain` and [`SinglesigKeys::vanilla_keychain`]); both account xPubs are then that
+/// account's xPub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct KeychainLayoutOverrides {
+    /// Keychain index for the colored side of the wallet (default: 0)
+    #[serde(default, deserialize_with = "from_str_or_number_optional")]
+    pub colored_keychain: Option<u8>,
+    /// Coin type of the colored-side account (default: 827166 on mainnet, 827167 otherwise)
+    #[serde(default, deserialize_with = "from_str_or_number_optional")]
+    pub colored_coin_type: Option<u32>,
+    /// Coin type of the vanilla-side account (default: 0 on mainnet, 1 otherwise)
+    #[serde(default, deserialize_with = "from_str_or_number_optional")]
+    pub vanilla_coin_type: Option<u32>,
+}
+
 /// Keys for the singlesig wallet.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -21,6 +43,11 @@ pub struct SinglesigKeys {
     /// Keychain index for the vanilla-side of the wallet (default: 0)
     #[serde(deserialize_with = "from_str_or_number_optional")]
     pub vanilla_keychain: Option<u8>,
+    /// Overrides of the default keychain layout (default: none).
+    ///
+    /// Flattened when serialized: its fields sit next to `vanilla_keychain`.
+    #[serde(flatten)]
+    pub keychain_layout: KeychainLayoutOverrides,
     /// Wallet master fingerprint
     pub master_fingerprint: String,
     /// Wallet mnemonic phrase
@@ -31,18 +58,44 @@ pub struct SinglesigKeys {
 }
 
 impl SinglesigKeys {
+    pub(crate) fn resolve_keychain_layout(
+        &self,
+        bitcoin_network: &BitcoinNetwork,
+    ) -> Result<KeychainLayout, Error> {
+        KeychainLayout::resolve(
+            bitcoin_network,
+            &self.keychain_layout,
+            self.vanilla_keychain,
+        )
+    }
+
     pub(crate) fn build_descriptors(
         &self,
         bitcoin_network: &BitcoinNetwork,
     ) -> Result<(WalletDescriptors, bool), Error> {
+        let layout = self.resolve_keychain_layout(bitcoin_network)?;
         let network_kind = bitcoin_network.network_kind();
         let xpub_rgb = str_to_xpub(&self.account_xpub_colored, &network_kind)?;
         let xpub_btc = str_to_xpub(&self.account_xpub_vanilla, &network_kind)?;
+        // purpose and account index are the same for both sides, so they share an account
+        // exactly when they share a coin type: the account xPubs must then be the same key, and
+        // different keys otherwise. An xPub under the wrong coin type still receives, but PSBTs
+        // spending from it carry key origins the signer won't derive. Compare the key, not its
+        // encoding: str_to_xpub already set the network, and depth, parent fingerprint and child
+        // number play no part in derivation.
+        let same_coin = layout.colored_coin_type == layout.vanilla_coin_type;
+        let same_key = xpub_rgb.public_key == xpub_btc.public_key
+            && xpub_rgb.chain_code == xpub_btc.chain_code;
+        if same_coin != same_key {
+            return Err(Error::InvalidKeychainLayout {
+                details: s!("account xpubs are inconsistent with the configured coin types"),
+            });
+        }
         Ok(if let Some(mnemonic) = &self.mnemonic {
             let descs = get_descriptors(
                 bitcoin_network,
                 mnemonic,
-                self.vanilla_keychain,
+                &layout,
                 &xpub_btc,
                 &xpub_rgb,
                 self.witness_version,
@@ -61,11 +114,10 @@ impl SinglesigKeys {
             (descs, false)
         } else {
             let descs = get_descriptors_from_xpubs(
-                bitcoin_network,
                 &self.master_fingerprint,
                 &xpub_rgb,
                 &xpub_btc,
-                self.vanilla_keychain,
+                &layout,
                 self.witness_version,
             )?;
             (descs, true)
@@ -78,6 +130,7 @@ impl SinglesigKeys {
             account_xpub_vanilla: keys.account_xpub_vanilla.clone(),
             account_xpub_colored: keys.account_xpub_colored.clone(),
             vanilla_keychain,
+            keychain_layout: KeychainLayoutOverrides::default(),
             master_fingerprint: keys.master_fingerprint.clone(),
             mnemonic: Some(keys.mnemonic.clone()),
             witness_version: keys.witness_version,
@@ -90,10 +143,19 @@ impl SinglesigKeys {
             account_xpub_vanilla: keys.account_xpub_vanilla.clone(),
             account_xpub_colored: keys.account_xpub_colored.clone(),
             vanilla_keychain,
+            keychain_layout: KeychainLayoutOverrides::default(),
             master_fingerprint: keys.master_fingerprint.clone(),
             mnemonic: None,
             witness_version: keys.witness_version,
         }
+    }
+
+    /// Return a copy of these keys with the given keychain layout overrides.
+    ///
+    /// See [`KeychainLayoutOverrides`].
+    pub fn with_keychain_layout(mut self, keychain_layout: KeychainLayoutOverrides) -> Self {
+        self.keychain_layout = keychain_layout;
+        self
     }
 }
 
@@ -107,6 +169,11 @@ pub struct Wallet {
     pub(crate) keys: SinglesigKeys,
     // colored and vanilla signers, empty for a watch-only wallet
     signers: [SignersContainer; 2],
+    /// ERA fork: the colored scripts this wallet watches for a payment from outside it, in this
+    /// process (see [`get_colored_address`](Wallet::get_colored_address)). Not persisted:
+    /// `go_online`'s full scan sees a payment made meanwhile, and the host names the addresses
+    /// it still waits for (`sync_colored_payments`).
+    pub(crate) watched_colored: HashSet<ScriptBuf>,
 }
 
 impl WalletCore for Wallet {
@@ -117,6 +184,11 @@ impl WalletCore for Wallet {
     fn internals_mut(&mut self) -> &mut WalletInternals {
         &mut self.internals
     }
+
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    fn watched_colored_spks(&self) -> Vec<ScriptBuf> {
+        self.colored_spks_still_watched(&self.watched_colored)
+    }
 }
 
 impl WalletBackup for Wallet {}
@@ -125,7 +197,11 @@ impl WalletOffline for Wallet {}
 
 #[cfg(feature = "_online")]
 impl WalletOnline for Wallet {
-    fn wallet_specific_consistency_checks(&mut self, txn: &DbTxn) -> Result<(), Error> {
+    fn wallet_specific_consistency_checks(
+        &mut self,
+        txn: &DbTxn,
+        excuse_initiated: bool,
+    ) -> Result<(), Error> {
         self.sync_wallet(
             txn,
             SyncOptions {
@@ -159,18 +235,32 @@ impl WalletOnline for Wallet {
         let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
         // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
         // a recipient, which leaves its inputs unspent in the DB until the next refresh
-        let waiting_counterparty_txids: HashSet<String> = txn
+        //
+        // ERA fork (D63): so may the TX of one still Initiated, when `excuse_initiated` (the
+        // completion of own spends is off). On RGB proxy protocol 1.0 send_end registers the
+        // signed TX on the sender proxy and posts the consignments before the commit that moves
+        // the transfer to WaitingCounterparty, so one that does not commit leaves it Initiated
+        // while a recipient that ACKs gets the TX released and broadcasts it; a donation's,
+        // inflation's, burn's or link's *_end broadcasts before its commit too. Called again,
+        // the *_end ends it. Only the transfer's own TX is excused, matched by TXID among BDK's
+        // canonical transactions as above: another TX spending its inputs, e.g. from another
+        // wallet on the same seed (CC-27), is still an inconsistency. With the completion on,
+        // the completion moves such a transfer on instead (unrecorded_spends), so its inputs are
+        // not excused here
+        let excused_txids: HashSet<String> = txn
             .iter_batch_transfers()?
             .into_iter()
-            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
+            .filter(|bt| {
+                !bt.incoming
+                    && (bt.status == TransferStatus::WaitingCounterparty
+                        || (excuse_initiated && bt.status == TransferStatus::Initiated))
+            })
             .filter_map(|bt| bt.txid)
             .collect();
         let spent_by_own_transfers: HashSet<String> = self
             .bdk_wallet()
             .transactions()
-            .filter(|wallet_tx| {
-                waiting_counterparty_txids.contains(&wallet_tx.tx_node.txid.to_string())
-            })
+            .filter(|wallet_tx| excused_txids.contains(&wallet_tx.tx_node.txid.to_string()))
             .flat_map(|wallet_tx| {
                 wallet_tx
                     .tx_node
@@ -191,6 +281,15 @@ impl WalletOnline for Wallet {
             });
         }
         Ok(())
+    }
+
+    // ERA fork (CC-99)
+    fn complete_unrecorded_spends(
+        &mut self,
+        txn: &DbTxn,
+        details: String,
+    ) -> Result<Vec<CompletedSpend>, Error> {
+        unrecorded_spends::complete(self, txn, details)
     }
 }
 
@@ -255,6 +354,11 @@ impl Wallet {
             }
         }
 
+        // load a legacy filesystem RGB stock, if any, before anything in the wallet dir is
+        // written: one that cannot be migrated is refused with the wallet as it was (review S2)
+        let legacy_rgb_stock =
+            load_legacy_rgb_stock(&wallet_dir).map_err(|e| rgb_state_refusal(&wallet_dir, e))?;
+
         // setup rgb-lib DB
         let database = setup_db(&wallet_dir)?;
 
@@ -268,7 +372,9 @@ impl Wallet {
         )?;
 
         // migrate any legacy filesystem RGB data into the DB (one-time, no-op otherwise)
-        migrate_rgb_fs_to_db(&wallet_dir, &database)?;
+        migrate_rgb_fs_to_db(&wallet_dir, &database, legacy_rgb_stock)?;
+        // refuse a stock that misses the contract of an asset the DB lists (review S1)
+        check_rgb_stock_holds_assets(&database).map_err(|e| rgb_state_refusal(&wallet_dir, e))?;
 
         // keep the signing keys outside the BDK wallet
         let signers = if watch_only {
@@ -316,10 +422,15 @@ impl Wallet {
                 bdk_pending: Arc::new(Mutex::new(ChangeSet::default())),
                 #[cfg(feature = "_online")]
                 online_data: None,
+                #[cfg(feature = "vss")]
+                vss_client: None,
+                #[cfg(feature = "vss")]
+                auto_backup_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 _directory_lock: directory_lock,
             },
             keys,
             signers,
+            watched_colored: HashSet::new(),
         })
     }
 
@@ -402,8 +513,238 @@ impl Wallet {
         let txn = self.database().begin_transaction()?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Get address completed");
         Ok(address.to_string())
+    }
+
+    /// Return a new Bitcoin address from the colored wallet.
+    ///
+    /// ERA fork: for a host that pays the wallet's RGB-ready UTXOs from another wallet of its
+    /// own, in a transaction it builds and broadcasts itself, instead of
+    /// [`create_utxos`](Wallet::create_utxos) spending the vanilla wallet. The index is
+    /// revealed and persisted, as [`get_address`](Wallet::get_address) does on the vanilla
+    /// keychain, so no two calls hand out the same address.
+    ///
+    /// The wallet watches the address in this process: the fast sync every call that syncs
+    /// makes, and [`sync_colored_payments`](Wallet::sync_colored_payments), ask the indexer about
+    /// it until a transaction pays it, and never after. Only an address handed out here and not
+    /// yet paid: asking about a change address rgb-lib revealed for its own transaction, or about
+    /// a paid one whose UTXO the wallet may have spent, would teach BDK an own spend whose record
+    /// was lost, and if that transaction then left the mempool, BDK would keep it and every
+    /// `go_online` would refuse (`UnrecordedSpendUnseen`). After a restart, `go_online`'s full
+    /// scan sees a payment made meanwhile; for one still awaited, the host names the addresses.
+    pub fn get_colored_address(&mut self) -> Result<String, Error> {
+        info!(self.logger(), "Getting colored address...");
+        let address = self.get_new_address()?;
+        self.watched_colored.insert(address.script_pubkey());
+        let txn = self.database().begin_transaction()?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
+        info!(self.logger(), "Get colored address completed");
+        Ok(address.to_string())
+    }
+
+    /// Record the UTXOs payments from outside the wallet put on its colored addresses: ask the
+    /// indexer about every colored script the wallet watches (see
+    /// [`get_colored_address`](Wallet::get_colored_address)) and no TX has paid yet, after adding
+    /// `addresses` to them. Each of `addresses` must be a colored address of this wallet that it
+    /// revealed (handed out), not one within the lookahead, which the next own reveal would take.
+    /// Otherwise [`Error::InvalidAddress`] and nothing is synced. A host names the ones it still
+    /// waits for after a restart. Nothing watched and unpaid: no request at all.
+    ///
+    /// ERA fork. Not the public [`sync`](crate::wallet::RgbWalletOpsOnline::sync), which would
+    /// see the payment too and teach BDK an own spend whose record was lost (the inputs of a
+    /// broadcast whose answer did not come back): this call only records, and such a spend stays
+    /// for `go_online` to complete (`OnlineOptions::complete_unrecorded_spends`).
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    pub fn sync_colored_payments(
+        &mut self,
+        online: Online,
+        addresses: Vec<String>,
+    ) -> Result<(), Error> {
+        info!(self.logger(), "Syncing colored payments...");
+        self.check_online(online)?;
+        let last_revealed = self
+            .bdk_wallet()
+            .spk_index()
+            .last_revealed_index(KeychainKind::External);
+        let mut named = Vec::with_capacity(addresses.len());
+        for address in &addresses {
+            let spk = self.get_script_pubkey(address)?;
+            match self.bdk_wallet().spk_index().index_of_spk(spk.clone()) {
+                Some((KeychainKind::External, index))
+                    if last_revealed.is_some_and(|last| *index <= last) =>
+                {
+                    named.push(spk)
+                }
+                _ => {
+                    return Err(Error::InvalidAddress {
+                        details: s!("not a colored address this wallet handed out"),
+                    });
+                }
+            }
+        }
+        self.watched_colored.extend(named);
+        let spks = self.watched_colored_spks();
+        if spks.is_empty() {
+            info!(
+                self.logger(),
+                "Sync colored payments completed: nothing watched"
+            );
+            return Ok(());
+        }
+        let txn = self.database().begin_transaction()?;
+        self.sync_colored_spks(&txn, spks)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Sync colored payments completed");
+        Ok(())
+    }
+
+    /// ERA fork (L4b): forget a payment of envelopes from outside the wallet that the host
+    /// believes will never confirm: dropped from every mempool, or replaced by a TX that pays none
+    /// of the wallet's colored scripts. BDK learns neither (rgb-lib's requests carry no expected
+    /// TXIDs, `ERA.md` §9): it keeps such a payment canonical and its envelopes listed,
+    /// unconfirmed, for good.
+    ///
+    /// BDK is told the TX — and every TX in its graph competing for the same coins — left the
+    /// mempool for good ([`DROPPED_UNTIL_MINED`]): none of them is canonical again until one is
+    /// mined, however often an indexer lists it unconfirmed. The payment's colored outputs that
+    /// exist are marked as not existing, as `go_online` marks a replaced payment's (CC-115): out
+    /// of every selection and of the consistency check, still listed by `list_unspents` with
+    /// `exists` false. Mined after all, the payment is canonical again by its anchor, and the
+    /// same rows exist again — confirmed, so nothing that lands on them can be lost. The host's
+    /// belief may be wrong at no cost: a payment still in some mempool is set aside until it
+    /// confirms, never brought back unconfirmed under a host that stopped watching it.
+    ///
+    /// Only when nothing of the wallet stands on the payment; otherwise nothing is changed and
+    /// [`DroppedPayment`] says why: BDK holds it as mined (any anchor, a reorged block's too), a
+    /// TX BDK holds as canonical spends one of its outputs (that TX would leave BDK's view with
+    /// it), setting it aside would let another TX BDK holds as not canonical come back (worked
+    /// out on a copy of BDK's graph first), a transfer still in play names it, or one of its
+    /// colored outputs was spent by the wallet or holds something. Nothing is asked of the
+    /// indexer.
+    ///
+    /// The rows and BDK's eviction are written in one database transaction (BDK's data is in
+    /// rgb-lib's database since beta.8), so either both are stored or neither. A call that
+    /// changes nothing (asked again) writes nothing.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    pub fn forget_dropped_payment(&mut self, txid: String) -> Result<DroppedPayment, Error> {
+        info!(self.logger(), "Forgetting dropped payment {txid}...");
+        let id = Txid::from_str(&txid).map_err(|_| Error::InvalidTxid)?;
+        let txid = id.to_string();
+        let bdk = self.bdk_wallet();
+        let graph = bdk.tx_graph();
+        let Some(node) = graph.get_tx_node(id) else {
+            info!(self.logger(), "Forget dropped payment: BDK never saw it");
+            return Ok(DroppedPayment::NotSeen);
+        };
+        if !node.anchors.is_empty() {
+            info!(
+                self.logger(),
+                "Forget dropped payment: BDK holds it as mined"
+            );
+            return Ok(DroppedPayment::Confirmed);
+        }
+        if bdk.transactions().any(|wallet_tx| {
+            wallet_tx
+                .tx_node
+                .tx
+                .input
+                .iter()
+                .any(|input| input.previous_output.txid == id)
+        }) {
+            info!(
+                self.logger(),
+                "Forget dropped payment: a canonical TX spends it"
+            );
+            return Ok(DroppedPayment::Spent);
+        }
+        // The payment and every TX competing for its coins, set aside together: alone, the loser
+        // of a conflict it won would be canonical again.
+        let mut evicted: BTreeSet<Txid> = graph
+            .direct_conflicts(&node.tx)
+            .map(|(_, conflicting)| conflicting)
+            .collect();
+        evicted.insert(id);
+        // Worked out on a copy first: nothing may become canonical that is not now.
+        let chain = bdk.local_chain();
+        let tip = chain.tip().block_id();
+        let canonical = |g: &bdk_wallet::chain::TxGraph<
+            bdk_wallet::chain::ConfirmationBlockTime,
+        >|
+         -> HashSet<Txid> {
+            g.list_canonical_txs(chain, tip, CanonicalizationParams::default())
+                .map(|c| c.tx_node.txid)
+                .collect()
+        };
+        let before = canonical(graph);
+        let mut probe = graph.clone();
+        for t in &evicted {
+            let _ = probe.insert_evicted_at(*t, DROPPED_UNTIL_MINED);
+        }
+        let after = canonical(&probe);
+        if after.difference(&before).next().is_some() {
+            info!(
+                self.logger(),
+                "Forget dropped payment: another TX would come back"
+            );
+            return Ok(DroppedPayment::Conflicted);
+        }
+        if after.contains(&id) {
+            info!(
+                self.logger(),
+                "Forget dropped payment: BDK keeps it canonical"
+            );
+            return Ok(DroppedPayment::Confirmed);
+        }
+        let evicting = evicted
+            .iter()
+            .any(|t| graph.get_last_evicted(*t) != Some(DROPPED_UNTIL_MINED));
+        let txn = self.database().begin_transaction()?;
+        let Some(envelopes) = unrecorded_spends::dropped_payment_envelopes(&txn, &txid)? else {
+            info!(
+                self.logger(),
+                "Forget dropped payment: the wallet stands on it"
+            );
+            return Ok(DroppedPayment::Held);
+        };
+        let marked = envelopes.len() as u32;
+        if marked == 0 && !evicting {
+            info!(
+                self.logger(),
+                "Forget dropped payment: forgotten before, nothing to change"
+            );
+            return Ok(DroppedPayment::Forgotten { envelopes: 0 });
+        }
+        for txo in envelopes {
+            let mut gone: DbTxoActMod = txo.into();
+            gone.exists = ActiveValue::Set(false);
+            txn.update_txo(gone)?;
+        }
+        if evicting {
+            let mut tx_update = bdk_wallet::chain::TxUpdate::default();
+            tx_update.evicted_ats = evicted.iter().map(|t| (*t, DROPPED_UNTIL_MINED)).collect();
+            self.bdk_wallet_mut()
+                .apply_update(Update {
+                    tx_update,
+                    ..Default::default()
+                })
+                .map_err(|e| Error::FailedBdkSync {
+                    details: e.to_string(),
+                })?;
+        }
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
+        warn!(
+            self.logger(),
+            "L4b: payment {txid} forgotten as dropped with {} competing TX(s), {marked} TXO(s) \
+             marked as not existing until one is mined",
+            evicted.len() - 1
+        );
+        Ok(DroppedPayment::Forgotten { envelopes: marked })
     }
 
     /// List the pending vanilla transactions that have reserved TXOs in the wallet.
@@ -555,6 +896,32 @@ impl Wallet {
         Ok(())
     }
 
+    /// ERA fork (CC-99): the record this wallet keeps of the vanilla transaction `txid`, if any.
+    ///
+    /// A `*_begin` with `dry_run = false` records the transaction it prepares and reserves its
+    /// inputs (`pending`); its `*_end`, and a completion by `go_online`
+    /// (`OnlineOptions::complete_unrecorded_spends`), release the reservations and keep the
+    /// record; an `*_end` given a PSBT no begin recorded creates the record. `None`: the wallet
+    /// has no record of the transaction (a `dry_run = true` PSBT never ended, one aborted with
+    /// [`abort_pending_vanilla_tx`](Wallet::abort_pending_vanilla_tx), or not a transaction of
+    /// this wallet).
+    ///
+    /// A host that refuses to end a PSBT this wallet did not record (so that a lost answer can
+    /// always be completed) can tell, with this, a transaction already recorded, whose end can be
+    /// answered without broadcasting it again, from one it never recorded.
+    pub fn vanilla_tx_record(&self, txid: String) -> Result<Option<VanillaTxRecord>, Error> {
+        let txn = self.database().begin_transaction()?;
+        let record = txn
+            .get_wallet_transaction_with_reserved_txos_by_txid(&txid)?
+            .map(|(wallet_transaction, reservations)| VanillaTxRecord {
+                txid: wallet_transaction.txid,
+                r#type: wallet_transaction.r#type,
+                pending: !reservations.is_empty(),
+            });
+        txn.commit()?;
+        Ok(record)
+    }
+
     fn finalize_offline_issuance<T: IssuedAssetDetails>(
         &self,
         txn: &DbTxn,
@@ -586,6 +953,7 @@ impl Wallet {
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Issue asset NIA completed");
         Ok(res)
     }
@@ -621,6 +989,7 @@ impl Wallet {
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Issue asset UDA completed");
         Ok(res)
     }
@@ -651,6 +1020,7 @@ impl Wallet {
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Issue asset CFA completed");
         Ok(res)
     }
@@ -708,6 +1078,7 @@ impl Wallet {
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Issue asset IFA completed");
         Ok(res)
     }
@@ -779,6 +1150,7 @@ impl Wallet {
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
         txn.commit()?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Issue asset BFA completed");
         Ok(res)
     }
@@ -876,6 +1248,7 @@ impl Wallet {
             self.store_receive_transfer(&txn, &receive_data_internal, min_confirmations)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Blind receive completed");
         Ok(ReceiveData {
             invoice: receive_data_internal.invoice_string,
@@ -995,6 +1368,7 @@ impl Wallet {
             self.store_receive_transfer(&txn, &receive_data_internal, min_confirmations)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Witness receive completed");
         Ok(ReceiveData {
             invoice: receive_data_internal.invoice_string,
@@ -1059,6 +1433,7 @@ impl Wallet {
         let res = self.create_utxos_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Create UTXOs completed");
         Ok(res)
     }
@@ -1143,6 +1518,78 @@ impl Wallet {
         Ok(online)
     }
 
+    /// ERA fork: go offline, dropping the online state [`go_online`](Wallet::go_online) built:
+    /// the indexer and resolver clients and the route of `OnlineOptions::forwarder_url`.
+    ///
+    /// Every [`Online`] handle of this wallet then gets [`Error::Offline`], so no request can go
+    /// out until the next `go_online`, which builds a new state and returns a new handle. A host
+    /// whose routes live only for a session (a loopback forwarder, whose port may belong to
+    /// another app once the session ends) calls this when the session ends. Going offline twice
+    /// is not an error.
+    pub fn go_offline(&mut self) {
+        info!(self.logger(), "Going offline...");
+        self.go_offline_impl();
+        info!(self.logger(), "Go offline completed");
+    }
+
+    /// ERA fork (CC-99): the spends of this wallet that the consistency check of the last
+    /// [`go_online`](Wallet::go_online) completed (`OnlineOptions::complete_unrecorded_spends`).
+    ///
+    /// Empty when nothing was completed, when that call skipped the check, when it failed, and
+    /// while the wallet is offline. Each call to `go_online` replaces it, so a host that wants
+    /// to act on a completion reads it right after the call that made it.
+    pub fn completed_spends(&self) -> Vec<CompletedSpend> {
+        self.online_data()
+            .as_ref()
+            .map(|online_data| online_data.completed_spends.clone())
+            .unwrap_or_default()
+    }
+
+    /// ERA fork (S2): the EVM chains left out of the session because their endpoint failed its
+    /// check (`OnlineOptions::defer_unavailable_evm_chains`), sorted by chain ID.
+    ///
+    /// What needs one of them meets [`Error::NoEvmRpcUrl`]: a received consignment that needs it
+    /// stays pending, a send that needs it fails before anything is written. Empty while the
+    /// wallet is offline, and when every configured chain is in use. Each `go_online` replaces it,
+    /// and a refresh or [`check_unavailable_evm_chains`](Wallet::check_unavailable_evm_chains)
+    /// that finds a chain back removes it.
+    pub fn unavailable_evm_chains(&self) -> Vec<UnavailableEvmChain> {
+        let mut chains: Vec<UnavailableEvmChain> = self
+            .online_data()
+            .as_ref()
+            .map(|online_data| {
+                online_data
+                    .unavailable_evm_chains
+                    .iter()
+                    .map(|(chain_id, (_, details))| UnavailableEvmChain {
+                        chain_id: *chain_id,
+                        details: details.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        chains.sort_by_key(|chain| chain.chain_id);
+        chains
+    }
+
+    /// ERA fork (S2): check again the EVM chains left out of the session
+    /// (`OnlineOptions::defer_unavailable_evm_chains`), using from now on each one whose endpoint
+    /// now passes its check, and return the ones still left out (as
+    /// [`unavailable_evm_chains`](Wallet::unavailable_evm_chains)).
+    ///
+    /// A refresh with an incoming transfer to process does this itself; a host calls it before an
+    /// operation that needs a chain, such as a send of an asset whose reject list an EVM contract
+    /// keeps. Nothing is asked when no chain is left out. A failed check is not an error: the
+    /// chain stays left out, with the new error's text.
+    pub fn check_unavailable_evm_chains(
+        &mut self,
+        online: Online,
+    ) -> Result<Vec<UnavailableEvmChain>, Error> {
+        self.check_online(online)?;
+        self.check_unavailable_evm_chains_impl();
+        Ok(self.unavailable_evm_chains())
+    }
+
     /// Send bitcoin funds to the provided address.
     ///
     /// This calls [`drain_to_begin`](Wallet::drain_to_begin), signs the resulting PSBT and finally
@@ -1164,6 +1611,7 @@ impl Wallet {
         let tx = self.drain_to_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Drain completed");
         Ok(tx.compute_txid().to_string())
     }
@@ -1221,6 +1669,7 @@ impl Wallet {
         let tx = self.drain_to_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Drain (end) completed");
         Ok(tx.compute_txid().to_string())
     }
@@ -1259,6 +1708,7 @@ impl Wallet {
         let res = self.send_end_impl(&txn, &begin_op_data.psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Send completed");
         Ok(res)
     }
@@ -1359,6 +1809,9 @@ impl Wallet {
             self.update_backup_info(&txn, false)?;
         }
         self.persist_and_commit(txn)?;
+        if !dry_run {
+            self.trigger_auto_backup();
+        }
         info!(self.logger(), "Send (begin) completed");
         Ok(SendBeginResult {
             psbt: begin_op_data.psbt.to_string(),
@@ -1401,6 +1854,7 @@ impl Wallet {
         let res = self.send_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Send (end) completed");
         Ok(res)
     }
@@ -1441,6 +1895,7 @@ impl Wallet {
             self.provide_out_of_band_consignment_impl(&txn, &consignment_path, media_file_paths)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Provide out-of-band consignment completed");
         Ok(res)
     }
@@ -1480,6 +1935,7 @@ impl Wallet {
         let res = self.provide_out_of_band_ack_impl(&txn, recipient_id)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Provide out-of-band ACK completed");
         Ok(res)
     }
@@ -1600,6 +2056,7 @@ impl Wallet {
         let res = self.inflate_end_impl(&txn, &begin_op_data.psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Inflate completed");
         Ok(res)
     }
@@ -1655,6 +2112,9 @@ impl Wallet {
             self.update_backup_info(&txn, false)?;
         }
         self.persist_and_commit(txn)?;
+        if !dry_run {
+            self.trigger_auto_backup();
+        }
         info!(self.logger(), "Inflate (begin) completed");
         Ok(InflateBeginResult {
             psbt: begin_operation_data.psbt.to_string(),
@@ -1688,6 +2148,7 @@ impl Wallet {
         let res = self.inflate_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Inflate (end) completed");
         Ok(res)
     }
@@ -1860,6 +2321,7 @@ impl Wallet {
         let res = self.link_end_impl(&txn, &begin_op_data.psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Link completed");
         Ok(res)
     }
@@ -1917,6 +2379,9 @@ impl Wallet {
             self.update_backup_info(&txn, false)?;
         }
         self.persist_and_commit(txn)?;
+        if !dry_run {
+            self.trigger_auto_backup();
+        }
         info!(self.logger(), "Link (begin) completed");
         Ok(LinkBeginResult {
             psbt: begin_operation_data.psbt.to_string(),
@@ -1954,6 +2419,7 @@ impl Wallet {
         let res = self.link_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Link (end) completed");
         Ok(res)
     }
@@ -2030,6 +2496,7 @@ impl Wallet {
         )?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Minting (begin) completed");
         Ok(MintBeginResult {
             psbt: begin_op_data.psbt.to_string(),
@@ -2097,7 +2564,46 @@ impl Wallet {
         };
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
+        self.trigger_auto_backup();
         info!(self.logger(), "Minting (end) completed");
         Ok(res)
+    }
+}
+
+#[cfg(feature = "vss")]
+impl Wallet {
+    /// Configure VSS backup for this wallet.
+    pub fn configure_vss_backup(
+        &mut self,
+        config: super::vss::VssBackupConfig,
+    ) -> Result<(), Error> {
+        WalletBackup::configure_vss_backup(self, config)
+    }
+
+    /// Disable VSS auto-backup.
+    pub fn disable_vss_auto_backup(&mut self) {
+        WalletBackup::disable_vss_auto_backup(self)
+    }
+
+    /// Perform a VSS backup.
+    pub async fn vss_backup(&self, client: &super::vss::VssBackupClient) -> Result<i64, Error> {
+        WalletBackup::vss_backup(self, client).await
+    }
+
+    /// Get VSS backup info.
+    pub async fn vss_backup_info(
+        &self,
+        client: &super::vss::VssBackupClient,
+    ) -> Result<super::vss::VssBackupInfo, Error> {
+        WalletBackup::vss_backup_info(self, client).await
+    }
+
+    /// Returns the configured VSS backup client, if any.
+    ///
+    /// This is the client constructed by [`configure_vss_backup`](Self::configure_vss_backup);
+    /// callers can reuse it for manual backup operations instead of building a
+    /// second client with the same configuration.
+    pub fn vss_client(&self) -> Option<Arc<super::vss::VssBackupClient>> {
+        WalletCore::vss_client(self).clone()
     }
 }

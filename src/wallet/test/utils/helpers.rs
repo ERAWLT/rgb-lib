@@ -1140,6 +1140,9 @@ pub(crate) fn test_go_online_options(indexer_url: Option<&str>) -> OnlineOptions
             super::super::ANVIL_CHAIN_ID,
             super::super::EVM_RPC_URL.to_string(),
         )])),
+        forwarder_url: None,
+        complete_unrecorded_spends: false,
+        defer_unavailable_evm_chains: false,
     }
 }
 
@@ -1546,12 +1549,17 @@ impl ProxyRelay {
 }
 
 // forward a request received by a mock proxy to the real one, returning its response body
+// (ERA fork: crate-visible, for era_regtest's sandbox-like sender proxy)
 #[cfg(feature = "electrum")]
-fn forward_to_proxy(req: &mockito::Request, body: Vec<u8>) -> Vec<u8> {
+pub(crate) fn forward_to_proxy(req: &mockito::Request, body: Vec<u8>) -> Vec<u8> {
     let content_type = req.header(CONTENT_TYPE)[0].clone();
     // the blocking client cannot run inside mockito's async runtime
     std::thread::spawn(move || {
-        RestClient::new()
+        // ERA fork: every client from the one TLS config (api::rest_client_builder)
+        crate::api::rest_client_builder()
+            .unwrap()
+            .build()
+            .unwrap()
             .post(PROXY_URL)
             .header(CONTENT_TYPE, content_type)
             .body(body)

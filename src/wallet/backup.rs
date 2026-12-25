@@ -60,13 +60,16 @@ pub(crate) struct BackupPubData {
 
 impl BackupPubData {
     fn nonce(&self) -> Result<[u8; BACKUP_NONCE_LENGTH], InternalError> {
-        let nonce_bytes = self.nonce.as_bytes();
-        nonce_bytes[0..BACKUP_NONCE_LENGTH]
-            .try_into()
-            .map_err(|_| InternalError::Unexpected)
+        // ERA fork: a shorter nonce (a damaged or crafted backup file) is an error, not a panic
+        self.nonce
+            .as_bytes()
+            .get(..BACKUP_NONCE_LENGTH)
+            .and_then(|prefix| prefix.try_into().ok())
+            .ok_or(InternalError::Unexpected)
     }
 }
 
+#[allow(async_fn_in_trait)]
 pub trait WalletBackup: WalletCore {
     /// For now setting the scrypt params is done only for testing purposes,
     /// a few details should be refined before allowing to set this in the public API:
@@ -175,6 +178,208 @@ pub trait WalletBackup: WalletCore {
         info!(self.logger(), "backup completed");
         Ok(())
     }
+
+    /// Perform a VSS backup of the wallet
+    ///
+    /// Creates a backup of the wallet directory and uploads it to the VSS server.
+    /// Returns the server-side version number of the uploaded backup.
+    #[cfg(feature = "vss")]
+    async fn vss_backup(&self, client: &super::vss::VssBackupClient) -> Result<i64, Error> {
+        {
+            let txn = self.database().begin_transaction()?;
+            self.update_backup_info(&txn, true)?;
+            txn.commit()?;
+        }
+        match self._vss_backup(client).await {
+            Ok(version) => Ok(version),
+            Err(e) => {
+                // Reset: mark wallet as needing a backup again so backup_info() returns true.
+                if let Ok(txn) = self.database().begin_transaction() {
+                    let _ = self.update_backup_info(&txn, false);
+                    let _ = txn.commit();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(feature = "vss")]
+    async fn _vss_backup(&self, client: &super::vss::VssBackupClient) -> Result<i64, Error> {
+        info!(self.logger(), "Starting VSS backup...");
+        let backup_data = super::vss::create_backup_data(self.wallet_dir(), self.logger())?;
+
+        info!(self.logger(), "Uploading to VSS server...");
+        let version = client.upload_backup(backup_data).await?;
+
+        info!(self.logger(), "VSS backup completed, version: {}", version);
+        Ok(version)
+    }
+
+    /// Configure VSS backup for this wallet, enabling automatic backups
+    /// after state-changing operations.
+    ///
+    /// Once configured, the wallet will automatically upload backups to the
+    /// VSS server after operations like send, receive, issue, etc.
+    #[cfg(feature = "vss")]
+    fn configure_vss_backup(&mut self, config: super::vss::VssBackupConfig) -> Result<(), Error> {
+        let auto_backup = config.auto_backup;
+        let client = super::vss::VssBackupClient::new(config)?;
+        self.set_vss_client(Some(Arc::new(client)));
+        info!(self.logger(), "VSS auto-backup configured");
+        // Upload an initial backup if the wallet has unsaved state, so
+        // enabling auto-backup never leaves an empty store behind.
+        if auto_backup {
+            let txn = self.database().begin_transaction()?;
+            let backup_required = self.get_backup_info(&txn)?;
+            txn.commit()?;
+            if backup_required {
+                info!(self.logger(), "VSS auto-backup: uploading initial backup");
+                self.trigger_auto_backup();
+            }
+        }
+        Ok(())
+    }
+
+    /// Disable VSS auto-backup.
+    #[cfg(feature = "vss")]
+    fn disable_vss_auto_backup(&mut self) {
+        self.set_vss_client(None);
+        info!(self.logger(), "VSS auto-backup disabled");
+    }
+
+    /// Trigger an automatic VSS backup if configured.
+    ///
+    /// This is called internally after state-changing operations. It creates
+    /// the backup data synchronously, then spawns an async task for the upload.
+    /// Errors are logged but not propagated (auto-backup is best-effort).
+    /// If a backup is already in progress, the call is skipped.
+    ///
+    /// **Note:** The backup data (zip of the wallet directory) is created
+    /// synchronously before the async upload task is spawned. This adds
+    /// latency proportional to wallet directory size to the calling
+    /// operation. The upload itself runs asynchronously and does not block.
+    #[cfg(feature = "vss")]
+    fn trigger_auto_backup(&self) {
+        use std::sync::atomic::Ordering;
+
+        /// Guard that resets the `AtomicBool` on drop, ensuring the flag is
+        /// cleared even if the async task panics.
+        struct BackupGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for BackupGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let Some(client) = self.vss_client() else {
+            return;
+        };
+
+        if !client.auto_backup() {
+            return;
+        }
+
+        // Skip if a backup is already in progress (swap returns the previous value;
+        // if it was already true, another backup is running so we skip this one).
+        if self.auto_backup_in_progress().swap(true, Ordering::SeqCst) {
+            debug!(
+                self.logger(),
+                "VSS auto-backup: skipping, already in progress"
+            );
+            return;
+        }
+
+        let handle = client.handle().clone();
+
+        // Create backup data synchronously (zip the wallet directory)
+        let backup_data = match super::vss::create_backup_data(self.wallet_dir(), self.logger()) {
+            Ok(data) => data,
+            Err(e) => {
+                error!(
+                    self.logger(),
+                    "VSS auto-backup: failed to create data: {}", e
+                );
+                client.record_auto_backup_result(Some(e.to_string()));
+                self.auto_backup_in_progress()
+                    .store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+
+        // Clone what the spawned task needs
+        let client = Arc::clone(client);
+        let backup_mode = client.backup_mode();
+        let logger = self.logger().clone();
+        let database = Arc::clone(self.database_arc());
+        let guard = BackupGuard(Arc::clone(self.auto_backup_in_progress()));
+
+        let upload_future = async move {
+            let _guard = guard;
+            debug!(logger, "VSS auto-backup: uploading...");
+            match client.upload_backup(backup_data).await {
+                Ok(version) => {
+                    info!(logger, "VSS auto-backup completed, version: {}", version);
+                    client.record_auto_backup_result(None);
+                    // Update backup timestamp on success
+                    if let Ok(txn) = database.begin_transaction()
+                        && let Ok(Some(backup_info)) = txn.get_backup_info()
+                    {
+                        let mut backup_info: DbBackupInfoActMod = backup_info.into();
+                        backup_info.last_backup_timestamp = sea_orm::ActiveValue::Set(
+                            time::OffsetDateTime::now_utc()
+                                .unix_timestamp_nanos()
+                                .to_string(),
+                        );
+                        if txn.update_backup_info(&mut backup_info).is_ok() {
+                            let _ = txn.commit();
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(logger, "VSS auto-backup failed: {}", e);
+                    client.record_auto_backup_result(Some(e.to_string()));
+                }
+            }
+        };
+
+        match backup_mode {
+            super::vss::VssBackupMode::Async => {
+                handle.spawn(upload_future);
+            }
+            super::vss::VssBackupMode::Blocking => {
+                // Use an OS thread so block_on() is safe even when called
+                // from within a tokio worker thread.
+                let _ = std::thread::spawn(move || handle.block_on(upload_future)).join();
+            }
+        }
+    }
+
+    /// Get VSS backup info
+    ///
+    /// Returns information about the current VSS backup state, including
+    /// whether a backup exists on the server and if a new backup is needed.
+    #[cfg(feature = "vss")]
+    async fn vss_backup_info(
+        &self,
+        client: &super::vss::VssBackupClient,
+    ) -> Result<super::vss::VssBackupInfo, Error> {
+        let server_version = client.get_backup_version().await?;
+        let backup_exists = server_version.is_some();
+        let txn = self.database().begin_transaction()?;
+        let backup_required = self.get_backup_info(&txn)?;
+        txn.commit()?;
+
+        Ok(super::vss::VssBackupInfo {
+            backup_exists,
+            server_version,
+            backup_required,
+            last_auto_backup_error: client.last_auto_backup_error(),
+        })
+    }
+
+    /// No-op auto-backup trigger when VSS feature is not enabled.
+    #[cfg(not(feature = "vss"))]
+    fn trigger_auto_backup(&self) {}
 
     fn get_backup_info(&self, txn: &DbTxn) -> Result<bool, Error> {
         Ok(if let Some(backup_info) = txn.get_backup_info()? {
@@ -586,7 +791,7 @@ fn get_cypher_secrets(password: &str, backup_pub_data: &BackupPubData) -> Result
     Ok(key)
 }
 
-fn stream_be32_nonce(
+pub(crate) fn stream_be32_nonce(
     prefix: &[u8; BACKUP_NONCE_LENGTH],
     position: u32,
     last_block: bool,
@@ -712,8 +917,13 @@ fn decrypt_stream(
                 .map_err(|_| Error::WrongPassword)?;
             destination.write_all(&cleartext)?;
         } else if read_count == 0 {
-            // A valid stream always ends with a chunk flagged as last, even if empty.
-            return Err(Error::WrongPassword);
+            // ERA fork: the file ends without its final block, the only short one, which
+            // encrypt_file always writes (a tag alone for data that fills its last block). Every
+            // block so far authenticated, so the password is right and the file is cut short:
+            // what came out is a prefix of the backup, not the backup.
+            return Err(Error::IO {
+                details: s!("the encrypted backup ends without its final block: it is truncated"),
+            });
         } else {
             let nonce = stream_be32_nonce(&nonce_prefix, position, true);
             let cleartext = aead
@@ -1486,6 +1696,7 @@ mod tests {
         let mut encrypted = Vec::new();
         encrypt_stream(&mut data.as_slice(), &mut encrypted, "password", &pub_data).unwrap();
 
+        // ERA fork: told apart from a wrong password, see decrypt_stream
         for chunk_count in 0..=2 {
             let truncated = &encrypted[..chunk_count * BACKUP_BUFFER_LEN_DECRYPT];
             let mut source = ShortReads {
@@ -1493,11 +1704,382 @@ mod tests {
                 interrupted: false,
             };
             let result = decrypt_stream(&mut source, &mut Vec::new(), "password", &pub_data);
-            assert_matches!(result, Err(Error::WrongPassword));
+            assert_matches!(result, Err(Error::IO { details }) if details.contains("truncated"));
 
             fs::write(&encrypted_path, truncated).unwrap();
             let result = decrypt_file(&encrypted_path, &cleartext_path, "password", &pub_data);
-            assert_matches!(result, Err(Error::WrongPassword));
+            assert_matches!(result, Err(Error::IO { details }) if details.contains("truncated"));
         }
+    }
+
+    // ERA fork: the decryption refuses a stream that ends without its final block, and the file
+    // backups written before that still restore
+    use crate::wallet::test::era_fixtures::{FIXTURE_PASSWORD, dir_listing, fixture_dir};
+
+    const PASSWORD: &str = "password";
+
+    fn pub_data() -> BackupPubData {
+        BackupPubData {
+            // cheap: what is under test is the stream, not the key derivation
+            scrypt_params: ScryptParams::new(Some(4), Some(8), Some(1)),
+            salt: s!("abcdefghijklmnopqrstuvwx"),
+            nonce: s!("0123456789abcdefghi"),
+            version: BACKUP_VERSION,
+        }
+    }
+
+    #[test]
+    fn a_backup_cut_short_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let clear = dir.path().join("clear");
+        let sealed = dir.path().join("sealed");
+        let cut = dir.path().join("cut");
+        let opened = dir.path().join("opened");
+        // no data, a byte, one and two whole blocks (their final block a tag alone), more
+        for len in [0usize, 1, 239, 478, 1000] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            fs::write(&clear, &plain).unwrap();
+            encrypt_file(&clear, &sealed, PASSWORD, &pub_data()).unwrap();
+            decrypt_file(&sealed, &opened, PASSWORD, &pub_data()).unwrap();
+            assert_eq!(fs::read(&opened).unwrap(), plain, "{len}");
+            let bytes = fs::read(&sealed).unwrap();
+            for at in 0..bytes.len() {
+                fs::write(&cut, &bytes[..at]).unwrap();
+                let result = decrypt_file(&cut, &opened, PASSWORD, &pub_data());
+                if at % BACKUP_BUFFER_LEN_DECRYPT == 0 {
+                    // every block there authenticates, the final one is missing
+                    assert!(
+                        matches!(result, Err(Error::IO { ref details }) if details.contains("truncated")),
+                        "{len} cut at {at}: {result:?}"
+                    );
+                } else {
+                    // a partial block does not authenticate
+                    assert!(
+                        matches!(result, Err(Error::WrongPassword)),
+                        "{len} cut at {at}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn d82e21a_file_backup_still_restores() {
+        // Wallet::backup at d82e21a, the rev the ERA app pinned before the check above
+        let fixtures = fixture_dir("d82e21a");
+        let fingerprint = fs::read_to_string(fixtures.join("vss_backup_fingerprint.txt")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // restore_backup works next to the backup file: a copy, not the fixture
+        let backup = root.path().join("seal").join("file_backup.bin");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join("file_backup.bin"), &backup).unwrap();
+        let target = root.path().join("data");
+        restore_backup(
+            backup.to_str().unwrap(),
+            FIXTURE_PASSWORD,
+            target.to_str().unwrap(),
+        )
+        .unwrap();
+        // what d82e21a's own restore_backup made of it, and the lock file a restore leaves since
+        // beta.9
+        let listing = dir_listing(&target, &fingerprint);
+        let (lock, restored): (Vec<&str>, Vec<&str>) = listing
+            .lines()
+            .partition(|l| l.ends_with(&format!("{fingerprint}/{WALLET_LOCK_FILE}")));
+        assert_eq!(lock.len(), 1, "{listing}");
+        assert_eq!(
+            restored,
+            fs::read_to_string(fixtures.join("file_backup_listing.txt"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_backup_file_with_a_short_nonce_is_an_error() {
+        // restore_backup sliced the nonce of the file's public data, and panicked on a short one
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let mut short = pub_data();
+        short.nonce = s!("short");
+        fs::write(
+            staging.join("backup.pub_data"),
+            serde_json::to_string(&short).unwrap(),
+        )
+        .unwrap();
+        fs::write(staging.join("backup.enc"), [0u8; 64]).unwrap();
+        let backup = dir.path().join("seal").join("backup");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        let logger = Logger::root(slog::Discard, o!());
+        zip_dir(&staging, &backup, false, &logger).unwrap();
+        let target = dir.path().join("data");
+        let result = restore_backup(backup.to_str().unwrap(), PASSWORD, target.to_str().unwrap());
+        assert!(matches!(result, Err(Error::Internal { .. })), "{result:?}");
+    }
+
+    // ERA fork: the tripwire of ERA.md section 7 on beta.8. The wallet of the d82e21a seal was
+    // written on UTEXO's v0.3.0-beta.34 (its database holds UTEXO's two migrations, BDK lives in
+    // bdk_db_watch_only, the RGB stock in rgb/): it has to open here, BDK's data and the RGB stock
+    // migrated into rgb_lib_db, or every wallet the app holds would be refused after the update
+    #[test]
+    #[cfg(all(
+        feature = "bdk_file_store_migration",
+        feature = "rgb_fs_store_migration"
+    ))]
+    fn d82e21a_wallet_opens_on_this_base() {
+        let fixtures = fixture_dir("d82e21a");
+        let fingerprint = fs::read_to_string(fixtures.join("vss_backup_fingerprint.txt")).unwrap();
+        let fingerprint = fingerprint.trim();
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("seal").join("file_backup.bin");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join("file_backup.bin"), &backup).unwrap();
+        let target = root.path().join("data");
+        restore_backup(
+            backup.to_str().unwrap(),
+            FIXTURE_PASSWORD,
+            target.to_str().unwrap(),
+        )
+        .unwrap();
+        let wallet_dir = target.join(fingerprint);
+        let manifest_before =
+            fs::read_to_string(wallet_dir.join(crate::wallet::core::WALLET_MANIFEST_FILE)).unwrap();
+
+        let mut wallet = Wallet::load(target.to_str().unwrap(), fingerprint, None).unwrap();
+        let descriptors = wallet.get_descriptors();
+        let unspents = RgbWalletOpsOffline::list_unspents(&mut wallet, None, false, true).unwrap();
+        drop(wallet);
+
+        // the legacy stores were imported and retired
+        assert!(!wallet_dir.join("rgb").exists());
+        assert!(!wallet_dir.join("bdk_db_watch_only").exists());
+        // a new watch-only wallet: its two descriptors, nothing received
+        assert!(descriptors.colored.starts_with("tr(["), "{descriptors:?}");
+        assert!(descriptors.vanilla.starts_with("tr(["), "{descriptors:?}");
+        assert!(unspents.is_empty());
+        // and it opens again, from the database alone
+        let wallet = Wallet::load(target.to_str().unwrap(), fingerprint, None).unwrap();
+        assert_eq!(wallet.get_descriptors().colored, descriptors.colored);
+        assert_eq!(wallet.get_descriptors().vanilla, descriptors.vanilla);
+        drop(wallet);
+        // the manifest is the beta.34 one, still readable (rewritten only by Wallet::new)
+        assert!(manifest_before.contains("\"vanilla_keychain\""));
+    }
+
+    /// The wallet of the d82e21a seal, restored under `root`: (data dir, fingerprint, wallet dir).
+    #[cfg(feature = "rgb_fs_store_migration")]
+    fn d82e21a_wallet(root: &Path) -> (PathBuf, String, PathBuf) {
+        let fixtures = fixture_dir("d82e21a");
+        let fingerprint = fs::read_to_string(fixtures.join("vss_backup_fingerprint.txt")).unwrap();
+        let fingerprint = fingerprint.trim().to_string();
+        let backup = root.join("seal").join("file_backup.bin");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join("file_backup.bin"), &backup).unwrap();
+        let target = root.join("data");
+        restore_backup(
+            backup.to_str().unwrap(),
+            FIXTURE_PASSWORD,
+            target.to_str().unwrap(),
+        )
+        .unwrap();
+        let wallet_dir = target.join(&fingerprint);
+        (target, fingerprint, wallet_dir)
+    }
+
+    /// Every entry under `wallet_dir` (a file with its bytes, a directory or a link as such), the
+    /// log left out: a refused open still logs.
+    #[cfg(feature = "rgb_fs_store_migration")]
+    fn wallet_entries(wallet_dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        WalkDir::new(wallet_dir)
+            .into_iter()
+            .map(|e| e.unwrap())
+            // the lock (beta.9) is taken before the wallet is looked at, and its file stays
+            .filter(|e| {
+                e.file_name() != crate::wallet::utils::LOG_FILE && e.file_name() != WALLET_LOCK_FILE
+            })
+            .map(|e| {
+                let path = e.path().strip_prefix(wallet_dir).unwrap();
+                let bytes = e.file_type().is_file().then(|| fs::read(e.path()).unwrap());
+                (format!("{}", path.display()), bytes)
+            })
+            // so is the folder of the transfers (beta.9), which an older wallet with none lacks:
+            // empty, it says nothing of one
+            .filter(|(path, _)| {
+                path != TRANSFERS_DIR || fs::read_dir(wallet_dir.join(path)).unwrap().count() > 0
+            })
+            .collect()
+    }
+
+    // ERA fork (review S2): a legacy stock that cannot be migrated is refused before anything in
+    // the wallet dir is written: the database keeps its migrations, BDK's legacy store its file,
+    // rgb/ its files. Each kind of damage, on the d82e21a wallet (UTEXO's beta.34 layout)
+    #[test]
+    #[cfg(all(
+        feature = "bdk_file_store_migration",
+        feature = "rgb_fs_store_migration"
+    ))]
+    fn d82e21a_wallet_with_a_damaged_stock_is_refused_untouched() {
+        type Damage = fn(&Path);
+        let cases: [(&str, Damage, &str); 7] = [
+            (
+                "state.dat removed",
+                |rgb| fs::remove_file(rgb.join("state.dat")).unwrap(),
+                "missing",
+            ),
+            (
+                "every stock file removed, in a wallet that was set up",
+                |rgb| {
+                    for name in ["stash.dat", "state.dat", "index.dat"] {
+                        fs::remove_file(rgb.join(name)).unwrap();
+                    }
+                },
+                "missing",
+            ),
+            (
+                "stash.dat cut short",
+                |rgb| {
+                    let stash = fs::read(rgb.join("stash.dat")).unwrap();
+                    fs::write(rgb.join("stash.dat"), &stash[..stash.len() / 2]).unwrap();
+                },
+                "cut_short",
+            ),
+            (
+                "index.dat longer than its content",
+                |rgb| {
+                    let mut index = fs::read(rgb.join("index.dat")).unwrap();
+                    index.push(0);
+                    fs::write(rgb.join("index.dat"), index).unwrap();
+                },
+                "trailing",
+            ),
+            (
+                "state.dat a directory",
+                |rgb| {
+                    fs::remove_file(rgb.join("state.dat")).unwrap();
+                    fs::create_dir(rgb.join("state.dat")).unwrap();
+                },
+                "not_a_file",
+            ),
+            (
+                "rgb a file",
+                |rgb| {
+                    fs::remove_dir_all(rgb).unwrap();
+                    fs::write(rgb, b"not a stock").unwrap();
+                },
+                "not_a_file",
+            ),
+            (
+                "rgb a symbolic link",
+                |rgb| {
+                    let moved = rgb.with_file_name("rgb.elsewhere");
+                    fs::rename(rgb, &moved).unwrap();
+                    std::os::unix::fs::symlink(&moved, rgb).unwrap();
+                },
+                "not_a_file",
+            ),
+        ];
+        for (case, damage, kind) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (target, fingerprint, wallet_dir) = d82e21a_wallet(root.path());
+            damage(&wallet_dir.join("rgb"));
+            let before = wallet_entries(&wallet_dir);
+
+            let result = Wallet::load(target.to_str().unwrap(), &fingerprint, None);
+            let error = result.err().unwrap_or_else(|| panic!("{case}: opened"));
+            assert!(
+                matches!(&error, Error::RgbStockDamaged { kind: k, .. } if k == kind),
+                "{case}: {error:?}"
+            );
+            assert_eq!(
+                error.rgb_stock_damage().map(|k| k.code()),
+                Some(kind),
+                "{case}"
+            );
+            assert_eq!(wallet_entries(&wallet_dir), before, "{case}: written");
+            assert!(wallet_dir.join("bdk_db_watch_only").exists(), "{case}");
+        }
+    }
+
+    // ERA fork (review S2): a wallet just restored from a VSS backup reports the same refusal
+    // against the backup, with its kind
+    #[test]
+    #[cfg(all(
+        feature = "vss",
+        feature = "bdk_file_store_migration",
+        feature = "rgb_fs_store_migration"
+    ))]
+    fn d82e21a_restored_wallet_with_a_damaged_stock_is_refused_against_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, fingerprint, wallet_dir) = d82e21a_wallet(root.path());
+        fs::remove_file(wallet_dir.join("rgb").join("index.dat")).unwrap();
+        fs::write(wallet_dir.join(crate::wallet::vss::VSS_RESTORE_MARKER), b"").unwrap();
+
+        let error = Wallet::load(target.to_str().unwrap(), &fingerprint, None)
+            .err()
+            .unwrap();
+        assert_matches!(
+            &error,
+            Error::RestoredBackupInconsistent { details }
+                if details == "RGB state (missing): index.dat missing"
+        );
+        assert_eq!(error.rgb_stock_damage(), Some(RgbStockDamage::Missing));
+        assert!(wallet_dir.join("rgb").join("stash.dat").exists());
+    }
+
+    // ERA fork (review N6): what the old fork's file stock (CC-101) leaves behind does not stop
+    // the migration: a store's `<file>.new` inside rgb/ is not read (the file next to it is the
+    // version that was completely written) and goes with rgb/, a staging dir rgb.new/ (at most an
+    // empty stock) and the runtime's lock of a killed process are swept. The wallet is d82e21a's:
+    // the rev the app pins today (7a53485) writes rgb/ with the same rgb-ops (0.11.1-rc.11) and
+    // strict encoding (1.0.2), whole files instead of field by field but the same bytes, and the
+    // same database migrations and manifest; only these leftovers are its own
+    #[test]
+    #[cfg(all(
+        feature = "bdk_file_store_migration",
+        feature = "rgb_fs_store_migration"
+    ))]
+    fn d82e21a_wallet_with_file_stock_leftovers_migrates() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, fingerprint, wallet_dir) = d82e21a_wallet(root.path());
+        let rgb = wallet_dir.join("rgb");
+        fs::write(rgb.join("stash.dat.new"), b"half a store").unwrap();
+        fs::create_dir(wallet_dir.join("rgb.new")).unwrap();
+        for name in ["stash.dat", "state.dat", "index.dat"] {
+            fs::copy(rgb.join(name), wallet_dir.join("rgb.new").join(name)).unwrap();
+        }
+        fs::write(wallet_dir.join("rgb_runtime.lock"), b"").unwrap();
+
+        let wallet = Wallet::load(target.to_str().unwrap(), &fingerprint, None).unwrap();
+        drop(wallet);
+        assert!(!rgb.exists());
+        assert!(!wallet_dir.join("rgb.new").exists());
+        assert!(!wallet_dir.join("rgb_runtime.lock").exists());
+        assert!(!wallet_dir.join("rgb.deleting").exists());
+        Wallet::load(target.to_str().unwrap(), &fingerprint, None).unwrap();
+    }
+
+    // ERA fork (review N6): an rgb/ holding no stock file in a wallet whose set-up never finished
+    // (no manifest: the old fork's creation died before its stock was renamed into place) is no
+    // stock to migrate: retired, and the wallet opens, and opens again
+    #[test]
+    #[cfg(all(
+        feature = "bdk_file_store_migration",
+        feature = "rgb_fs_store_migration"
+    ))]
+    fn an_unfinished_wallet_with_an_empty_rgb_dir_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, fingerprint, wallet_dir) = d82e21a_wallet(root.path());
+        let wallet = Wallet::load(target.to_str().unwrap(), &fingerprint, None).unwrap();
+        let (wallet_data, keys) = (wallet.get_wallet_data(), wallet.get_keys());
+        drop(wallet);
+        fs::remove_file(wallet_dir.join(crate::wallet::core::WALLET_MANIFEST_FILE)).unwrap();
+        fs::create_dir(wallet_dir.join("rgb")).unwrap();
+        fs::write(wallet_dir.join("rgb").join("index.dat.new"), b"a store's").unwrap();
+
+        drop(Wallet::new(wallet_data.clone(), keys.clone()).unwrap());
+        assert!(!wallet_dir.join("rgb").exists());
+        drop(Wallet::new(wallet_data, keys).unwrap());
     }
 }

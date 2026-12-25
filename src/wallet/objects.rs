@@ -116,6 +116,13 @@ pub struct OnlineData {
     // Ed25519 keys authenticating calls to proxies with proxy-level authentication enabled, by
     // proxy URL (see OnlineOptions::proxy_auth_keys)
     pub(crate) proxy_auth_keys: HashMap<String, ed25519_dalek::SigningKey>,
+    // ERA fork: set by go_online from OnlineOptions::forwarder_url
+    pub(crate) forwarder: Option<Forwarder>,
+    // ERA fork (CC-99): what the last go_online completed (OnlineOptions::complete_unrecorded_spends)
+    pub(crate) completed_spends: Vec<CompletedSpend>,
+    // ERA fork (S2): the EVM chains whose endpoint failed its check, left out of evm_chains and
+    // evm_rpc_urls until a check passes (OnlineOptions::defer_unavailable_evm_chains), by chain ID
+    pub(crate) unavailable_evm_chains: HashMap<u64, (EvmChain, String)>,
 }
 
 #[cfg(feature = "_online")]
@@ -195,6 +202,105 @@ pub struct OnlineOptions {
     ///
     /// Only used when the wallet supports the [`AssetSchema::Bfa`] schema.
     pub evm_chains: HashMap<u64, EvmChain>,
+    /// ERA fork: URL of a loopback HTTP forwarder that carries every RGB proxy and reject-list
+    /// request this wallet makes while online (`http://` to `127.0.0.0/8` or `[::1]`, with a path
+    /// that holds a per-session secret: a loopback port is open to every app on the device, and
+    /// the path also authenticates the forwarder's refusals; a URL without a path is refused).
+    ///
+    /// Each request is sent to this URL instead of the endpoint it is meant for, unchanged
+    /// otherwise, and names that endpoint in the `X-Era-Forward-Target` header (an absolute
+    /// `https://` URL for an `rpcs://` transport endpoint, `http://` for `rpc://`) and the service
+    /// in `X-Era-Forward-Kind` (`rgb-proxy` or `reject-list`). An endpoint with userinfo or a
+    /// fragment is not requested at all ([`Error::InvalidForwardTarget`]). A 403 answer with an
+    /// `X-Era-Forward-Refused` header and an `X-Era-Forward-Session` header naming this URL's
+    /// path is the forwarder's refusal ([`Error::ForwarderRefused`]), and a
+    /// reject list is read only from a 200 answer that is empty or holds an opout. Invoices and
+    /// the transport endpoints stored with transfers keep the real endpoints. There is no
+    /// fallback to a direct connection, redirects are not followed, and no error names this URL.
+    /// Indexer traffic is not affected: point `indexer_url` at the forwarder for that.
+    ///
+    /// Every `go_online` call applies the value. A call whose new `indexer_url` fails its probe
+    /// while a forwarder is set before or by the call leaves the wallet offline: the last indexer
+    /// URL is a route of the forwarder's last session. So does a call that gives an invalid
+    /// `forwarder_url` ([`Error::InvalidForwarderUrl`]) while a forwarder is set; without one, it
+    /// changes nothing. `Wallet::go_offline` drops the route when a session ends. `None` (the default, and what a missing field deserializes to) contacts
+    /// those services directly, as upstream rgb-lib does. The contract is described in the fork's
+    /// `ERA.md`.
+    #[serde(default)]
+    pub forwarder_url: Option<String>,
+    /// ERA fork (CC-99): whether the consistency check completes this wallet's own colored spends
+    /// whose record was lost, instead of refusing to go online.
+    ///
+    /// Such a spend is a transaction this wallet built and recorded at its `*_begin` (a send, or a
+    /// drain begun with `dry_run = false`) that reached the network while the operation that
+    /// broadcast it did not commit: its answer was lost, the process died, or the wallet was
+    /// restored from a backup taken in between. Its inputs are then spent on chain and unspent in
+    /// the wallet's database, which upstream reports as [`Error::Inconsistency`] on every
+    /// `go_online`. With this set, the check writes what that operation would have committed
+    /// (the inputs spent, the change known, the RGB transition in the stash, the transfer
+    /// `WaitingConfirmations`, the drain's reservations released), provided every coin in
+    /// question is spent by such a transaction and the indexer knows it; it broadcasts nothing
+    /// and contacts no RGB proxy. A coin nothing spends is accepted in one case only (CC-115): it
+    /// holds nothing, BDK has seen the transaction that created it and no longer holds it as
+    /// canonical (a payment replaced before it confirmed, by a conflicting transaction BDK
+    /// learnt), and no transfer of this wallet still in play names that transaction; its row is
+    /// then marked as not existing until that transaction is back. What it completed is read with
+    /// [`Wallet::completed_spends`](crate::wallet::Wallet::completed_spends). Anything it cannot
+    /// prove is refused as before, with nothing committed to the database (a `stash-refused`
+    /// [`Error::UnrecordedSpend`] can leave spends consumed before it in the stash, see the fork's
+    /// `ERA.md`, section 6): [`Error::Inconsistency`] (whose [`Error::inconsistency_reason`] says
+    /// why), [`Error::UnrecordedSpendUnseen`], [`Error::UnrecordedSpend`] or the indexer's
+    /// error.
+    ///
+    /// `false` (the default, and what a missing field deserializes to) keeps upstream's check,
+    /// save one excuse (D63): the spend of an outgoing transfer still `Initiated` by its own
+    /// transaction (matched by TXID) passes, as upstream passes one of a transfer waiting for its
+    /// counterparty, since on RGB proxy protocol 1.0 a `send_end` that did not commit leaves the
+    /// transfer `Initiated` while its recipient broadcasts the released transaction; the
+    /// transfer's `*_end`, called again, ends it. With this set, that spend is the completion's.
+    /// Ignored with `skip_consistency_check`, and on multisig and MPC wallets. The contract is
+    /// described in the fork's `ERA.md`.
+    #[serde(default)]
+    pub complete_unrecorded_spends: bool,
+    /// ERA fork (S2): whether an EVM chain whose endpoint fails its check (see
+    /// [`evm_chains`](OnlineOptions::evm_chains)) is left out of the session instead of failing
+    /// `go_online`.
+    ///
+    /// The check fails when the endpoint cannot be reached or does not answer as an EVM JSON-RPC
+    /// server ([`Error::InvalidEvmRpcUrl`]), answers for another chain
+    /// ([`Error::EvmChainIdMismatch`]) or does not serve what confirming mint locks needs
+    /// ([`Error::InvalidEvmRpcUrl`]). Upstream fails the whole `go_online` then, so an EVM node that
+    /// is down takes the wallet offline, its bitcoins and its other schemas included. With this
+    /// set, such a chain is left out of the session as if it were not configured, and the wallet
+    /// goes online: what needs the chain meets [`Error::NoEvmRpcUrl`], which leaves a received
+    /// consignment that needs it (the mint locks of a BFA asset) pending, to be validated at a later
+    /// refresh, and fails a send that needs it (a reject list kept by an EVM contract) before
+    /// anything is written. Each refresh that has an incoming transfer to process checks the chains
+    /// left out again, as does [`Wallet::check_unavailable_evm_chains`](crate::wallet::Wallet::check_unavailable_evm_chains),
+    /// and a chain whose check passes is used from then on; so does the next `go_online`. The
+    /// chains left out are read with
+    /// [`Wallet::unavailable_evm_chains`](crate::wallet::Wallet::unavailable_evm_chains).
+    ///
+    /// A chain configured with inconsistent mint lock blocks ([`Error::InvalidEvmChain`]) is the
+    /// host's mistake, not the endpoint's, and fails `go_online` either way. `false` (the default,
+    /// and what a missing field deserializes to) is upstream's `go_online`. Only used when the
+    /// wallet supports the [`AssetSchema::Bfa`] schema. The contract is described in the fork's
+    /// `ERA.md`.
+    #[serde(default)]
+    pub defer_unavailable_evm_chains: bool,
+}
+
+/// ERA fork (S2): an EVM chain left out of the session because its endpoint failed its check, see
+/// [`OnlineOptions::defer_unavailable_evm_chains`].
+#[cfg(feature = "_online")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct UnavailableEvmChain {
+    /// The EIP-155 chain ID the endpoint is configured for
+    pub chain_id: u64,
+    /// Why its last check failed: the error's text, which names the endpoint by its scheme and
+    /// host only (never its path, query or user info)
+    pub details: String,
 }
 
 /// An EVM chain mint operations use, see [`OnlineOptions::evm_chains`].
@@ -1621,6 +1727,21 @@ pub enum TransactionType {
     SendBtc,
     /// Incoming transaction
     Incoming,
+}
+
+/// ERA fork (CC-99): the record a wallet keeps of a vanilla transaction, see
+/// [`Wallet::vanilla_tx_record`](crate::wallet::Wallet::vanilla_tx_record).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct VanillaTxRecord {
+    /// Transaction ID
+    pub txid: String,
+    /// What the transaction does
+    pub r#type: WalletTransactionType,
+    /// Whether it still holds the inputs it reserved (what
+    /// [`Wallet::list_pending_vanilla_txs`](crate::wallet::Wallet::list_pending_vanilla_txs)
+    /// lists): its `*_end` has not run, nor a completion
+    pub pending: bool,
 }
 
 /// A pending vanilla transaction that has reserved TXOs in the wallet.

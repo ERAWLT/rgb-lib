@@ -62,6 +62,7 @@ interface RgbLibError {
   FileAlreadyExists(string path);
   FileTooLarge(string file_path, u64 max_size);
   FingerprintMismatch();
+  ForwarderRefused(string target, string reason);
   HashMismatch();
   IO(string details);
   Inconsistency(string details);
@@ -78,6 +79,8 @@ interface RgbLibError {
   InvalidAttachments(string details);
   InvalidBeforeBlock(string details);
   InvalidBitcoinKeys();
+  InvalidForwarderUrl(string details);
+  InvalidForwardTarget(string details);
   InvalidBitcoinNetwork(string network);
   InvalidBurnReason(string details);
   InvalidColoringInfo(string details);
@@ -100,6 +103,7 @@ interface RgbLibError {
   InvalidFingerprint();
   InvalidIndexer(string details);
   InvalidInvoice(string details);
+  InvalidKeychainLayout(string details);
   InvalidLinkedContract(string contract_id, string details);
   InvalidMnemonic(string details);
   InvalidMultisigThreshold(u8 required, u8 total);
@@ -172,8 +176,10 @@ interface RgbLibError {
   RecipientIDDuplicated();
   RejectListService(string details);
   RestClientBuild(string details);
+  RestoredBackupInconsistent(string details);
   RgbInspection(string details);
   SendCancelled();
+  RgbStockDamaged(string details, string kind);
   SignedTxCleared();
   TooHighInflationAmounts();
   TooHighIssuanceAmounts();
@@ -184,6 +190,8 @@ interface RgbLibError {
   UnknownLinkedContract(string contract_id);
   UnknownRgbSchema(string schema_id);
   UnknownTransfer(string txid);
+  UnrecordedSpend(string txid, string reason, i32? batch_transfer_idx);
+  UnrecordedSpendUnseen(string txid, i32? batch_transfer_idx);
   UnsupportedAddressReuse(string details);
   UnsupportedBackupVersion(string version);
   UnsupportedBurn(AssetSchema asset_schema);
@@ -194,6 +202,11 @@ interface RgbLibError {
   UnsupportedSchema(AssetSchema asset_schema);
   UnsupportedTransportType();
   UnsupportedWalletManifestVersion(string version);
+  VssAuth(string details);
+  VssBackupNotFound();
+  VssBackupUnencrypted();
+  VssError(string details);
+  VssVersionConflict(string details);
   WalletAlreadyOpen(string path);
   WalletDirAlreadyExists(string path);
   WalletRestoreIncomplete(string path);
@@ -570,6 +583,9 @@ dictionary OnlineOptions {
   u32 failed_witness_receive_grace_secs;
   record<string, string> proxy_auth_keys;
   record<u64, EvmChain> evm_chains;
+  string? forwarder_url = null;
+  boolean complete_unrecorded_spends = false;
+  boolean defer_unavailable_evm_chains = false;
 };
 
 [Remote]
@@ -758,10 +774,18 @@ dictionary WalletData {
 };
 
 [Remote]
+dictionary KeychainLayoutOverrides {
+  u8? colored_keychain;
+  u32? colored_coin_type;
+  u32? vanilla_coin_type;
+};
+
+[Remote]
 dictionary SinglesigKeys {
   string account_xpub_vanilla;
   string account_xpub_colored;
   u8? vanilla_keychain;
+  KeychainLayoutOverrides keychain_layout;
   string master_fingerprint;
   string? mnemonic;
   WitnessVersion witness_version;

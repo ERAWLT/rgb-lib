@@ -48,22 +48,42 @@ x25519-dalek = { version = "3", optional = true, default-features = false, featu
 hkdf = { version = "0.13", optional = true, default-features = false }
 hmac = { version = "0.13", optional = true, default-features = false }
 sha2 = { version = "0.11", optional = true, default-features = false }
+# ERA fork: Runtime::new and the VSS client need "rt-multi-thread", which used to arrive only
+# through sea-orm-cli (the migration CLI)
 tokio = { version = "1", optional = true, default-features = false, features = [
+    "rt",
     "rt-multi-thread",
 ] }
+# ERA fork: "std" was only ever enabled by sqlx-postgres, which the library no longer pulls in
 hex = { version = "0.4.3", default-features = false, features = [
     "alloc",
+    "std",
 ] }
 rand = { version = "0.10.4", optional = true, default-features = false, features = [
     "thread_rng",
 ] }
+# ERA fork: one TLS stack on every target. reqwest's own "rustls" feature would bring aws-lc
+# and rustls-platform-verifier (JNI setup on Android), and the Android build used to add a
+# vendored OpenSSL through native-tls on top. "rustls-no-provider" plus the ring-based config
+# built in api::rest_client_builder leaves rustls on ring, the stack minreq (esplora) and bitreq
+# (vss) already use. The other reqwest defaults are kept as they were, except "http2": HTTP/1.1
+# only (h2 and hyper's HTTP/2 client are not built), which api::rest_client_builder's ALPN has to
+# match. In the ERA app every proxy request is plain HTTP/1.1 to its loopback forwarder anyway;
+# the direct https route negotiates HTTP/1.1, which every RGB proxy serves.
 reqwest = { version = "0.13", optional = true, default-features = false, features = [
     "blocking",
+    "charset",
     "json",
     "multipart",
+    "rustls-no-provider",
+    "system-proxy",
 ] }
 rgb-lib-migration = { path = "migration", version = "0.3.0-beta.6", optional = true, default-features = false }
-rustls = { version = "0.23.48", optional = true, default-features = false }
+rustls = { version = "0.23.48", optional = true, default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
 scrypt = { version = "0.12.0", optional = true, default-features = false, features = [
     "phc",
 ] }
@@ -91,8 +111,14 @@ file-format = { version = "0.29.0", optional = true, default-features = false, f
 ] }
 url = { version = "2.5", optional = true, default-features = false }
 walkdir = { version = "3.1.1", optional = true, default-features = false }
+webpki-roots = { version = "1", optional = true, default-features = false }
 zip = { version = "9.9.0", optional = true, default-features = false, features = [
     "zstd",
+] }
+
+# VSS backup (optional), from UTEXO-Protocol/rgb-lib (see ERA.md, "VSS")
+vss-client = { package = "vss-client-ng", git = "https://github.com/lightningdevkit/vss-client", rev = "ad63805047561dcf3117cd992ad6d8bc3881adef", default-features = false, optional = true, features = [
+    "sigs-auth",
 ] }
 
 # RGB-related deps
@@ -127,22 +153,15 @@ mockito = { version = "1", default-features = false }
 once_cell = { version = "1.21", default-features = false }
 regex = { version = "1.13", default-features = false }
 serial_test = { version = "4.0", default-features = false }
+tokio = { version = "1", default-features = false, features = [
+    "macros",
+    "rt-multi-thread",
+] }
 tempfile = { version = "3.27.0", default-features = false }
-
-# OS-specific reqwest features
-[target.'cfg(target_os = "android")'.dependencies.reqwest]
-version = "0.13"
-optional = true
-features = ["native-tls-vendored"]
-
-[target.'cfg(not(target_os = "android"))'.dependencies.reqwest]
-version = "0.13"
-optional = true
-features = ["rustls"]
 
 [features]
 default = ["wallet", "bitcoind", "electrum", "esplora", "bdk_file_store_migration", "rgb_fs_store_migration"]
-all = ["wallet", "bitcoind", "electrum", "esplora", "bdk_file_store_migration", "rgb_fs_store_migration"]
+all = ["wallet", "bitcoind", "electrum", "esplora", "bdk_file_store_migration", "rgb_fs_store_migration", "vss"]
 # the wallet functionality; without it only the APIs that don't need a wallet (e.g. consignment
 # inspection and validation with resolvers provided by the caller, or with an indexer with an
 # indexer validation feature) are available, pulling in just the RGB crates and few other
@@ -184,7 +203,8 @@ _online = ["wallet", "dep:hkdf", "dep:hmac", "dep:x25519-dalek"]
 # implied by each indexer validation feature, marking a build that can validate consignments
 # reaching the network; it exists only to avoid repeating the list of indexer validation features
 # in cfgs and must not be enabled on its own
-_validation = ["reqwest"]
+# ERA fork: every HTTP client is built by api::rest_client_builder (rustls on ring, webpki roots)
+_validation = ["reqwest", "dep:rustls", "dep:webpki-roots"]
 # support for an indexer, to use it with an online wallet (enabling the wallet functionality)
 bitcoind = [
     "_online",
@@ -215,7 +235,14 @@ esplora_validation = [
     "_validation",
     "rgb-ops/esplora_blocking",
 ]
+# VSS (Versioned Storage Service) backups of the wallet directory, from UTEXO-Protocol/rgb-lib
+vss = ["wallet", "dep:vss-client", "tokio/rt", "tokio/rt-multi-thread"]
 camel_case = []
+
+# ERA fork: tests carried from the previous base that still need porting to beta.8 are compiled
+# only under this cfg, which no build sets (see ERA.md, "Carried onto beta.8")
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(era_beta8_pending)"] }
 
 [profile.release]
 # make overflow bugs fail loudly instead of producing wrong amounts
